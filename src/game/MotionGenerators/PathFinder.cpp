@@ -407,6 +407,9 @@ void PathFinder::BuildPolyPath(const Vector3& startPos, const Vector3& endPos)
         if (m_pointPathLimit > m_pathPolyRefs.size())
             m_pathPolyRefs.resize(m_pointPathLimit);
     }
+    m_swimFromStart = false;
+    m_swimToEnd = false;
+
     float distToStartPoly, distToEndPoly;
     float startPoint[VERTEX_SIZE] = {startPos.y, startPos.z, startPos.x};
     float endPoint[VERTEX_SIZE] = {endPos.y, endPos.z, endPos.x};
@@ -690,6 +693,16 @@ void PathFinder::BuildPolyPath(const Vector3& startPos, const Vector3& endPos)
 #else
                     m_pointPathLimit);  // max number of polygons in output path
 #endif
+
+            // the bed below a liquid and the liquid surface are separate layers of the navmesh and only the surface
+            // is connected to the shore - a swimmer close to the bed needs the surface layer to get in or out of water
+            const bool pathComplete = m_polyLength && dtStatusSucceed(dtResult) && m_pathPolyRefs[m_polyLength - 1] == endPoly;
+#ifdef ENABLE_PLAYERBOTS
+            if (BuildSwimPolyPath(startPos, endPos, startPoint, endPoint, startPoly, endPoly, pathComplete, m_pointPathLimit / 2))
+#else
+            if (BuildSwimPolyPath(startPos, endPos, startPoint, endPoint, startPoly, endPoly, pathComplete, m_pointPathLimit))
+#endif
+                dtResult = DT_SUCCESS;
         }
         else
         {
@@ -973,6 +986,9 @@ void PathFinder::BuildPointPath(const float* startPoint, const float* endPoint)
         return;
     }
 
+    if (m_swimFromStart || m_swimToEnd)
+        AdjustSwimPathHeights();
+
     // first point is always our current location - we need the next one
     setActualEndPosition(m_pathPoints[pointCount - 1]);
 
@@ -998,6 +1014,193 @@ void PathFinder::BuildPointPath(const float* startPoint, const float* endPoint)
     NormalizePath();
 
     DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::BuildPointPath path type %d size %d poly-size %d\n", m_type, pointCount, m_polyLength);
+}
+
+dtPolyRef PathFinder::getLiquidSurfacePoly(const Vector3& pos, const float* point, dtPolyRef bedPoly) const
+{
+    // only of interest when the position was matched to a polygon that is not part of a liquid surface
+    unsigned short polyFlags = 0;
+    if (dtStatusFailed(m_navMesh->getPolyFlags(bedPoly, &polyFlags)) || (polyFlags & (NAV_WATER | NAV_MAGMA_SLIME)))
+        return INVALID_POLYREF;
+
+    // liquid surfaces this unit is allowed to use
+    const unsigned short swimFlags = m_filter.getIncludeFlags() & ~m_filter.getExcludeFlags() & (NAV_WATER | NAV_MAGMA_SLIME);
+    if (!swimFlags)
+        return INVALID_POLYREF;
+
+    GridMapLiquidData liquid;
+    const GridMapLiquidStatus status = m_sourceUnit->GetTerrain()->getLiquidStatus(pos.x, pos.y, pos.z, MAP_ALL_LIQUIDS, &liquid);
+    if (status != LIQUID_MAP_IN_WATER && status != LIQUID_MAP_UNDER_WATER)
+        return INVALID_POLYREF;
+
+    // polygons below shallow liquid are connected to the shore already (and the surface layer does not exist there)
+    float bedHeight = pos.z;
+    if (dtStatusFailed(m_navMeshQuery->getPolyHeight(bedPoly, point, &bedHeight)))
+    {
+        float closestPoint[VERTEX_SIZE];
+        if (dtStatusSucceed(m_navMeshQuery->closestPointOnPoly(bedPoly, point, closestPoint, nullptr)))
+            bedHeight = closestPoint[1];
+    }
+
+    if (liquid.level - bedHeight < SWIM_SURFACE_MIN_DEPTH)
+        return INVALID_POLYREF;
+
+    dtQueryFilter surfaceFilter;
+    surfaceFilter.setIncludeFlags(swimFlags);
+    surfaceFilter.setExcludeFlags(m_filter.getExcludeFlags());
+
+    const float surfacePoint[VERTEX_SIZE] = {point[0], liquid.level, point[2]};
+    const float extents[VERTEX_SIZE] = {NearPolySearchBound[0], 2.0f, NearPolySearchBound[2]};
+    float closestPoint[VERTEX_SIZE];
+    dtPolyRef surfacePoly = INVALID_POLYREF;
+    if (dtStatusFailed(m_navMeshQuery->findNearestPoly(surfacePoint, extents, &surfaceFilter, &surfacePoly, closestPoint)))
+        return INVALID_POLYREF;
+
+    return surfacePoly;
+}
+
+bool PathFinder::getPolyPathLength2D(const float* startPoint, const float* endPoint, const dtPolyRef* polyPath, uint32 polyPathSize, float& length) const
+{
+    if (!polyPathSize)
+        return false;
+
+    // the destination may be off the last polygon
+    float pathEnd[VERTEX_SIZE];
+    if (dtStatusFailed(m_navMeshQuery->closestPointOnPoly(polyPath[polyPathSize - 1], endPoint, pathEnd, nullptr)))
+        return false;
+
+    std::vector<float> corners(m_pointPathLimit * VERTEX_SIZE);
+    int cornerCount = 0;
+    const dtStatus dtResult = m_navMeshQuery->findStraightPath(startPoint, pathEnd, polyPath, polyPathSize, corners.data(), nullptr, nullptr, &cornerCount, m_pointPathLimit);
+    if (dtStatusFailed(dtResult) || cornerCount < 1)
+        return false;
+
+    length = 0.f;
+    for (int i = 1; i < cornerCount; ++i)
+        length += dtVdist2D(&corners[(i - 1) * VERTEX_SIZE], &corners[i * VERTEX_SIZE]);
+
+    return true;
+}
+
+bool PathFinder::BuildSwimPolyPath(const Vector3& startPos, const Vector3& endPos, const float* startPoint, const float* endPoint,
+                                   dtPolyRef& startPoly, dtPolyRef& endPoly, bool pathComplete, uint32 maxPolys)
+{
+    // positions are in transport space and use the transport model navmesh while on a transport
+    if (!m_sourceUnit || !m_sourceUnit->CanSwim() || m_sourceUnit->GetTransport())
+        return false;
+
+    const dtPolyRef surfaceStartPoly = getLiquidSurfacePoly(startPos, startPoint, startPoly);
+    const dtPolyRef surfaceEndPoly = getLiquidSurfacePoly(endPos, endPoint, endPoly);
+    if (surfaceStartPoly == INVALID_POLYREF && surfaceEndPoly == INVALID_POLYREF)
+        return false;
+
+    const dtPolyRef swimStartPoly = surfaceStartPoly != INVALID_POLYREF ? surfaceStartPoly : startPoly;
+    const dtPolyRef swimEndPoly = surfaceEndPoly != INVALID_POLYREF ? surfaceEndPoly : endPoly;
+
+    std::vector<dtPolyRef> swimPath(maxPolys);
+    uint32 swimLength = 0;
+    if (swimStartPoly == swimEndPoly)
+    {
+        swimPath[0] = swimStartPoly;
+        swimLength = 1;
+    }
+    else
+    {
+        const dtStatus dtResult = m_navMeshQuery->findPath(swimStartPoly, swimEndPoly, startPoint, endPoint, &m_filter, swimPath.data(), (int*)&swimLength, maxPolys);
+        if (dtStatusFailed(dtResult) || !swimLength || swimPath[swimLength - 1] != swimEndPoly)
+            return false;
+    }
+
+    // a path that stays on the bed is kept unless it is a long way around (the bed is usually an island without any
+    // connection to the shore, but when it has one, that connection can be anywhere)
+    if (pathComplete)
+    {
+        float bedPathLength, swimPathLength;
+        if (!getPolyPathLength2D(startPoint, endPoint, m_pathPolyRefs.data(), m_polyLength, bedPathLength) ||
+                !getPolyPathLength2D(startPoint, endPoint, swimPath.data(), swimLength, swimPathLength))
+            return false;
+
+        if (bedPathLength <= swimPathLength * SWIM_PATH_DETOUR_FACTOR + SWIM_PATH_DETOUR_SLACK)
+            return false;
+    }
+
+    DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ BuildSwimPolyPath :: using liquid surface for%s%s\n",
+                     surfaceStartPoly != INVALID_POLYREF ? " start" : "", surfaceEndPoly != INVALID_POLYREF ? " end" : "");
+
+    memcpy(m_pathPolyRefs.data(), swimPath.data(), swimLength * sizeof(dtPolyRef));
+    m_polyLength = swimLength;
+    startPoly = swimStartPoly;
+    endPoly = swimEndPoly;
+    m_swimFromStart = surfaceStartPoly != INVALID_POLYREF;
+    m_swimToEnd = surfaceEndPoly != INVALID_POLYREF;
+    return true;
+}
+
+void PathFinder::AdjustSwimPathHeights()
+{
+    // points generated on the liquid surface are at surface height while the unit starts and/or ends below it
+    // a swimmer moves freely inside of the liquid - dive or ascend along the way instead of going by the surface
+    const size_t pointCount = m_pathPoints.size();
+    if (pointCount < 3 || !m_sourceUnit)
+        return;
+
+    TerrainInfo const* terrain = m_sourceUnit->GetTerrain();
+    std::vector<GridMapLiquidData> liquid(pointCount);
+
+    auto isInLiquid = [&](size_t index)
+    {
+        const Vector3& point = m_pathPoints[index];
+        const GridMapLiquidStatus status = terrain->getLiquidStatus(point.x, point.y, point.z, MAP_ALL_LIQUIDS, &liquid[index]);
+        return status == LIQUID_MAP_UNDER_WATER || status == LIQUID_MAP_IN_WATER || status == LIQUID_MAP_WATER_WALK;
+    };
+
+    // spread the height difference between both anchors evenly over the points in between
+    auto slope = [&](size_t from, size_t to)
+    {
+        float totalLength = 0.f;
+        for (size_t i = from; i < to; ++i)
+            totalLength += (m_pathPoints[i + 1] - m_pathPoints[i]).xy().length();
+
+        if (totalLength < 0.1f)
+            return;
+
+        const float fromZ = m_pathPoints[from].z;
+        const float toZ = m_pathPoints[to].z;
+        float length = 0.f;
+        for (size_t i = from + 1; i < to; ++i)
+        {
+            length += (m_pathPoints[i] - m_pathPoints[i - 1]).xy().length();
+
+            // stay inside of the liquid
+            float z = fromZ + (toZ - fromZ) * (length / totalLength);
+            z = std::max(z, liquid[i].depth_level);
+            z = std::min(z, liquid[i].level);
+            m_pathPoints[i].z = z;
+        }
+    };
+
+    size_t lastSwimPoint = 0;
+    if (m_swimFromStart)
+    {
+        while (lastSwimPoint + 2 < pointCount && isInLiquid(lastSwimPoint + 1))
+            ++lastSwimPoint;
+
+        if (lastSwimPoint)
+            slope(0, lastSwimPoint + 1);
+    }
+
+    // nothing more to do when the first pass went all the way to the end
+    if (m_swimToEnd && lastSwimPoint + 2 < pointCount)
+    {
+        // do not touch the points (and their anchor) handled by the first pass
+        const size_t firstAllowedPoint = m_swimFromStart ? lastSwimPoint + 2 : 1;
+        size_t firstSwimPoint = pointCount - 1;
+        while (firstSwimPoint > firstAllowedPoint && isInLiquid(firstSwimPoint - 1))
+            --firstSwimPoint;
+
+        if (firstSwimPoint < pointCount - 1)
+            slope(firstSwimPoint - 1, pointCount - 1);
+    }
 }
 
 void PathFinder::NormalizePath()
@@ -1056,7 +1259,7 @@ void PathFinder::createFilter()
             includeFlags |= (NAV_GROUND | NAV_WATER);
             excludeFlags |= (NAV_MAGMA_SLIME | NAV_GROUND_STEEP);
 
-            m_filter.setAreaCost(9, 20.0f);  //Water
+            m_filter.setAreaCost(9, 3.0f);   //Water (swim speed vs mounted speed) - higher values cause huge detours to avoid short swims
             m_filter.setAreaCost(12, 5.0f);  //Mob proximity
             m_filter.setAreaCost(13, 20.0f); //Mob aggro
         }

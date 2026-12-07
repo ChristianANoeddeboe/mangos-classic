@@ -47,6 +47,13 @@ class Unit;
 #define SMOOTH_PATH_STEP_SIZE   4.0f
 #define SMOOTH_PATH_SLOP        0.3f
 
+// A position below a liquid is matched to the liquid surface instead of the bed below it, when
+// - the bed is at least this far below the surface (shallower beds are connected to the shore)
+#define SWIM_SURFACE_MIN_DEPTH  1.0f
+// - there is no path along the bed or it is longer than (path along the surface * factor + slack)
+#define SWIM_PATH_DETOUR_FACTOR 1.5f
+#define SWIM_PATH_DETOUR_SLACK  5.0f
+
 // How many points can be cutted
 // May occupt visual bugs when lenght > 20y
 #define SKIP_POINT_LIMIT        6
@@ -135,6 +142,10 @@ class PathFinder
 
         bool                    m_ignoreNormalization;
 
+        // set when the start/end of the current poly path was moved from the bed below a liquid onto its surface
+        bool                    m_swimFromStart = false;
+        bool                    m_swimToEnd = false;
+
         dtQueryFilter m_filter;                     // use single filter for all movements, update it when needed
 
         void setStartPosition(const Vector3& point) { m_startPosition = point; }
@@ -161,6 +172,13 @@ class PathFinder
         void BuildPolyPath(const Vector3& startPos, const Vector3& endPos);
         void BuildPointPath(const float* startPoint, const float* endPoint);
         void BuildShortcut();
+
+        // swimming support - the navmesh has separate layers for the bed below a liquid and for its surface
+        dtPolyRef getLiquidSurfacePoly(const Vector3& pos, const float* point, dtPolyRef bedPoly) const;
+        bool getPolyPathLength2D(const float* startPoint, const float* endPoint, const dtPolyRef* polyPath, uint32 polyPathSize, float& length) const;
+        bool BuildSwimPolyPath(const Vector3& startPos, const Vector3& endPos, const float* startPoint, const float* endPoint,
+                               dtPolyRef& startPoly, dtPolyRef& endPoly, bool pathComplete, uint32 maxPolys);
+        void AdjustSwimPathHeights();
 #ifdef ENABLE_PLAYERBOTS
         bool IsPointHigherThan(const Vector3& posOne, const Vector3& posTwo);
 #endif
