@@ -25,6 +25,7 @@
 #include "DetourNavMeshBuilder.h"
 #include "DetourCommon.h"
 
+#include <algorithm>
 #include <climits>
 #include <fstream>
 #include <future>
@@ -57,6 +58,46 @@ void rcModAlmostUnwalkableTriangles(rcContext* ctx, const float walkableSlopeAng
             // Check if the face is walkable.
             if (norm[1] <= walkableThr)
                 areas[i] = NAV_AREA_GROUND_STEEP; //Slopes between 50 and 60. Walkable for mobs, unwalkable for players.
+        }
+    }
+}
+
+// Adds the liquid surfaces to the heightfield of the solid geometry.
+// A liquid span is solid for recast: whatever is below it only keeps the room up to the liquid surface. A walkable
+// bed below shallow liquid would lose its room that way and be replaced by the liquid surface, turning water that
+// can be waded through into an area for swimmers only. Up to wadeDepth the bed is kept instead and no liquid surface
+// is added. The step from the liquid surface down to such a bed can be walked as long as wadeDepth <= walkableClimb.
+static void rcMergeLiquidHeightfield(rcContext* ctx, rcHeightfield& solid, const rcHeightfield& liquid, const int wadeDepth, const int flagMergeThreshold)
+{
+    // liquid this close to the bed never was a separate span, so leave the area of the bed alone there
+    const int minMarkDepth = 2;
+
+    for (int z = 0; z < liquid.height; ++z)
+    {
+        for (int x = 0; x < liquid.width; ++x)
+        {
+            for (const rcSpan* liquidSpan = liquid.spans[x + z * liquid.width]; liquidSpan; liquidSpan = liquidSpan->next)
+            {
+                // the bed is the highest solid span that starts below the liquid surface
+                rcSpan* bed = nullptr;
+                for (rcSpan* span = solid.spans[x + z * solid.width]; span && span->smin <= liquidSpan->smax; span = span->next)
+                    bed = span;
+
+                if (bed && bed->area != RC_NULL_AREA)
+                {
+                    const int depth = (int)liquidSpan->smax - (int)bed->smax;
+                    if (depth <= wadeDepth)
+                    {
+                        // nothing should wade through magma or slime as if it was ground
+                        if (depth >= minMarkDepth && liquidSpan->area == NAV_AREA_MAGMA_SLIME)
+                            bed->area = NAV_AREA_MAGMA_SLIME;
+
+                        continue;
+                    }
+                }
+
+                rcAddSpan(ctx, solid, x, z, liquidSpan->smin, liquidSpan->smax, liquidSpan->area, flagMergeThreshold);
+            }
         }
     }
 }
@@ -330,7 +371,7 @@ namespace MMAP
         rcCalcGridSize(config.bmin, config.bmax, config.cs, &config.width, &config.height);
 
         Tile tile;
-        buildCommonTile(modelName.data(), tile, config, tVerts, tVertCount, tTris, tTriCount, nullptr, 0, nullptr, 0, 0);
+        buildCommonTile(modelName.data(), tile, config, tVerts, tVertCount, tTris, tTriCount, nullptr, 0, nullptr, 0, nullptr, 0);
 
         IntermediateValues iv;
         iv.polyMesh = tile.pmesh;
@@ -771,7 +812,11 @@ namespace MMAP
 
         rcConfig config;
         memset(&config, 0, sizeof(rcConfig));
-        config = getTileConfig(mapID, tileX, tileY);
+        json tileConfig = getTileConfig(mapID, tileX, tileY);
+        config = tileConfig;
+
+        // the liquid surface has to stay in reach of the bed next to it
+        const int liquidWadeDepth = std::min(tileConfig["liquidWadeDepth"].get<int>(), config.walkableClimb);
 
         rcVcopy(config.bmin, bmin);
         rcVcopy(config.bmax, bmax);
@@ -806,7 +851,7 @@ namespace MMAP
                 tileCfg.bmax[0] += tileCfg.borderSize * tileCfg.cs;
                 tileCfg.bmax[2] += tileCfg.borderSize * tileCfg.cs;
 
-                buildCommonTile(tileString, tile, tileCfg, tVerts, tVertCount, tTris, tTriCount, lVerts, lVertCount, lTris, lTriCount, lTriFlags);
+                buildCommonTile(tileString, tile, tileCfg, tVerts, tVertCount, tTris, tTriCount, lVerts, lVertCount, lTris, lTriCount, lTriFlags, liquidWadeDepth);
             }
         }
 
@@ -1012,7 +1057,7 @@ namespace MMAP
     }
 
     bool MapBuilder::buildCommonTile(const char* tileString, Tile& tile, rcConfig& tileCfg, float* tVerts, int tVertCount, int* tTris, int tTriCount, float* lVerts, int lVertCount,
-                                     int* lTris, int lTriCount, uint8* lTriFlags)
+                                     int* lTris, int lTriCount, uint8* lTriFlags, int liquidWadeDepth)
     {
         // Build heightfield for walkable area
         tile.solid = rcAllocHeightfield();
@@ -1036,8 +1081,21 @@ namespace MMAP
         rcFilterLowHangingWalkableObstacles(m_rcContext, tileCfg.walkableClimb, *tile.solid);
         rcFilterLedgeSpans(m_rcContext, tileCfg.walkableHeight, tileCfg.walkableClimb, *tile.solid);
         rcFilterWalkableLowHeightSpans(m_rcContext, tileCfg.walkableHeight, *tile.solid);
-        if (lVerts)
-            rcRasterizeTriangles(m_rcContext, lVerts, lVertCount, lTris, lTriFlags, lTriCount, *tile.solid, tileCfg.walkableClimb);
+        if (lVerts && lTriCount)
+        {
+            // liquids get their own heightfield first, to be able to tell how deep they are
+            rcHeightfield* liquid = rcAllocHeightfield();
+            if (!liquid || !rcCreateHeightfield(m_rcContext, *liquid, tileCfg.width, tileCfg.height, tileCfg.bmin, tileCfg.bmax, tileCfg.cs, tileCfg.ch))
+            {
+                printf("%s Failed building liquid heightfield!                \n", tileString);
+                rcFreeHeightField(liquid);
+                return false;
+            }
+
+            rcRasterizeTriangles(m_rcContext, lVerts, lVertCount, lTris, lTriFlags, lTriCount, *liquid, tileCfg.walkableClimb);
+            rcMergeLiquidHeightfield(m_rcContext, *tile.solid, *liquid, liquidWadeDepth, tileCfg.walkableClimb);
+            rcFreeHeightField(liquid);
+        }
 
         // compact heightfield spans
         tile.chf = rcAllocCompactHeightfield();
@@ -1220,6 +1278,7 @@ namespace MMAP
             {"walkableRadius", 2},
             {"walkableSlopeAngle", 60.0f},
             {"liquidFlagMergeThreshold", 0.0f},
+            {"liquidWadeDepth", 4},
         };
     }
 
