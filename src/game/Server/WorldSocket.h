@@ -107,7 +107,7 @@ class WorldSocket : public MaNGOS::AsyncSocket<WorldSocket>
 
         const uint32 m_seed;
 
-        BigNumber m_s;
+        BigNumber m_sessionKey;      // the SRP6 session key K (see GetSessionKey below)
 
         /// process one incoming packet.
         virtual bool ProcessIncomingData() override;
@@ -129,18 +129,20 @@ class WorldSocket : public MaNGOS::AsyncSocket<WorldSocket>
         WorldSocket(boost::asio::io_context& context);
 
         // send a packet \o/
-        void SendPacket(const WorldPacket& pct, bool immediate = false);
+        void SendPacket(const WorldPacket& pct);
 
         void FinalizeSession() { m_session = nullptr; }
 
         bool OnOpen() override;
 
-        /// Return the session key
-        BigNumber& GetSessionKey() { return m_s; }
+        /// Return the session key (K, 40 bytes once authenticated)
+        BigNumber& GetSessionKey() { return m_sessionKey; }
 
         std::deque<uint32> GetOutOpcodeHistory();
         std::deque<uint32> GetIncOpcodeHistory();
 
+        /// Reads Network.PacketCooldowns into m_packetCooldowns; must run before any socket is accepted
+        static void LoadPacketCooldowns();
         static std::vector<uint32> m_packetCooldowns;
         std::map<uint32, TimePoint> m_lastPacket;
 

@@ -18,54 +18,71 @@
 
 #include "MaNGOSsoap.h"
 
+#include <atomic>
+#include <memory>
 #include <string>
 
-SOAPThread::SOAPThread(const std::string& host, int port) : m_host(host), m_port(port), m_workerThread(&SOAPThread::Work, this) {}
+SOAPThread::SOAPThread(const std::string& host, int port) : m_host(host), m_port(port)
+{
+    soap_init(&m_soap);
+    soap_set_imode(&m_soap, SOAP_C_UTFSTRING);
+    soap_set_omode(&m_soap, SOAP_C_UTFSTRING);
+
+    m_soap.accept_timeout = AcceptTimeout;
+    m_soap.recv_timeout = DataTimeout;
+    m_soap.send_timeout = DataTimeout;
+}
+
+std::unique_ptr<SOAPThread> SOAPThread::Create(const std::string& host, int port)
+{
+    std::unique_ptr<SOAPThread> soapThread(new SOAPThread(host, port));
+    if (soap_bind(&soapThread->m_soap, host.c_str(), port, BackLogSize) < 0)
+    {
+        sLog.outError("MaNGOSsoap: couldn't bind to %s:%d", host.c_str(), port);
+        return nullptr;
+    }
+
+    sLog.outString("MaNGOSsoap: bound to http://%s:%d", host.c_str(), port);
+    return soapThread;
+}
+
+void SOAPThread::Start()
+{
+    m_workerThread = std::thread(&SOAPThread::Work, this);
+}
 
 SOAPThread::~SOAPThread()
 {
     sLog.outError("SOAP shutting down");
-    m_workerThread.join();
+    if (m_workerThread.joinable())
+        m_workerThread.join();
+
+    soap_end(&m_soap);
+    soap_done(&m_soap);
 }
 
 void SOAPThread::Work()
 {
-    soap soap;
-
-    soap_init(&soap);
-    soap_set_imode(&soap, SOAP_C_UTFSTRING);
-    soap_set_omode(&soap, SOAP_C_UTFSTRING);
-
-    soap.accept_timeout = AcceptTimeout;
-    soap.recv_timeout = DataTimeout;
-    soap.send_timeout = DataTimeout;
-
-    if (soap_bind(&soap, m_host.c_str(), m_port, BackLogSize) < 0)
-    {
-        sLog.outError("MaNGOSsoap: couldn't bind to %s:%d", m_host.c_str(), m_port);
-        exit(-1);
-    }
-
-    sLog.outString("MaNGOSsoap: bound to http://%s:%d", m_host.c_str(), m_port);
-
     while (!World::IsStopped())
     {
-        auto s = soap_accept(&soap);
+        auto s = soap_accept(&m_soap);
 
         // timeout?
         if (s == SOAP_INVALID_SOCKET)
             continue;
 
-        DEBUG_LOG("MaNGOSsoap: accepted connection from IP=%d.%d.%d.%d", (int)(soap.ip >> 24) & 0xFF, (int)(soap.ip >> 16) & 0xFF, (int)(soap.ip >> 8) & 0xFF, (int)soap.ip & 0xFF);
+        DEBUG_LOG("MaNGOSsoap: accepted connection from IP=%d.%d.%d.%d", (int)(m_soap.ip >> 24) & 0xFF, (int)(m_soap.ip >> 16) & 0xFF, (int)(m_soap.ip >> 8) & 0xFF, (int)m_soap.ip & 0xFF);
 
-        auto copy = soap_copy(&soap);
+        auto copy = soap_copy(&m_soap);
         soap_serve(copy);
-        soap_destroy(copy);
+        soap_destroy(copy); // deserialized C++ objects
+        soap_end(copy);     // temporary data
+        soap_free(copy);    // the copied context itself (allocated by soap_copy)
     }
-
-    soap_end(&soap);
-    soap_done(&soap);
 }
+
+// 50 ms waits for a queued command once the world has stopped, before the request gives up
+static const int StoppedGraceWaits = 20;
 
 /*
 Code used for generating stubs:
@@ -105,32 +122,46 @@ int ns1__executeCommand(soap* soap, char* command, char** result)
 
     DEBUG_LOG("MaNGOSsoap: got command '%s'", command);
 
-    bool commandExecuted = false, commandSucceeded = false;
-    std::vector<char> buffer;
-    buffer.reserve(SOAPThread::CommandOutputBufferSize);
+    // shared with the callbacks, which the world thread can still run after this request gave up
+    struct CommandState
+    {
+        std::vector<char> buffer;
+        std::atomic<bool> executed{false};
+        bool succeeded = false;
+    };
+    auto const state = std::make_shared<CommandState>();
+    state->buffer.reserve(SOAPThread::CommandOutputBufferSize);
 
     // commands are executed in the world thread. We have to wait for them to be completed
     sWorld.QueueCliCommand(new CliCommandHolder(accountId, SEC_CONSOLE, command,
-                           [&buffer](const char* output)
+                           [state](const char* output)
     {
         assert(output);
 
         for (auto p = output; *p; ++p)
-            buffer.push_back(*p);
+            state->buffer.push_back(*p);
     },
-    [soap, &commandExecuted, &commandSucceeded](bool success)
+    [state](bool success)
     {
-        commandExecuted = true;
-        commandSucceeded = success;
+        state->succeeded = success;
+        state->executed = true;
     }));
 
-    while (!commandExecuted)
+    // after the world stops, its thread only ends the current tick, which can still run the command
+    // (server exit stops the world from it); past this grace, give up rather than block the shutdown
+    int stoppedWaits = 0;
+    while (!state->executed)
+    {
+        if (World::IsStopped() && ++stoppedWaits > StoppedGraceWaits)
+            return soap_sender_fault(soap, "Server is shutting down", "The command was not run, or ran without a reply, because the server is shutting down");
+
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 
-    buffer.push_back(0);
-    auto const printBuffer = soap_strdup(soap, &buffer[0]);
+    state->buffer.push_back(0);
+    auto const printBuffer = soap_strdup(soap, &state->buffer[0]);
 
-    if (!commandSucceeded)
+    if (!state->succeeded)
     {
         auto ret = soap_sender_fault(soap, printBuffer, printBuffer);
 

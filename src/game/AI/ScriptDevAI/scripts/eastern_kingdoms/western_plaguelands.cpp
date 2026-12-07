@@ -307,6 +307,17 @@ struct npc_taelan_fordringAI: public npc_escortAI, private DialogueHelper
         }
     }
 
+    void JustRespawned() override
+    {
+        m_scarletComplete = false;
+        m_fightStarted = false;
+        m_taelanDead = false;
+        m_hasMount = false;
+        DisableDialogue();
+
+        npc_escortAI::JustRespawned();
+    }
+
     void JustReachedHome() override
     {
         if (m_scarletComplete)
@@ -404,6 +415,7 @@ struct npc_taelan_fordringAI: public npc_escortAI, private DialogueHelper
                 CreatureList lCavaliersInRange;
                 GetCreatureListWithEntryInGrid(lCavaliersInRange, m_creature, NPC_SCARLET_CAVALIER, 10.0f);
 
+                m_lCavalierGuids.clear();
                 uint8 index = 0;
                 for (auto* cavalier : lCavaliersInRange)
                 {
@@ -666,20 +678,20 @@ bool QuestRewarded_npc_taelan_fordring(Player* player, Creature* creature, const
     return true;
 }
 
-bool EffectDummyCreature_npc_taelan_fordring(Unit* caster, uint32 spellId, SpellEffectIndex effIndex, Creature* creatureTarget, ObjectGuid /*originalCasterGuid*/)
+// 18969 - Taelan Death
+struct TaelanDeath : public SpellScript
 {
-    // always check spellid and effectindex
-    if (spellId == SPELL_TAELAN_DEATH && effIndex == EFFECT_INDEX_0 && caster->GetEntry() == NPC_ISILLIEN)
+    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
     {
-        creatureTarget->AI()->EnterEvadeMode();
-        caster->SetFacingToObject(creatureTarget);
-        ((Creature*)caster)->AI()->EnterEvadeMode();
-
-        return true;
+        Unit* caster = spell->GetCaster();
+        Unit* target = spell->GetUnitTarget();
+        if (target->AI())
+            target->AI()->EnterEvadeMode();
+        caster->SetFacingToObject(target);
+        if (caster->AI())
+            caster->AI()->EnterEvadeMode();
     }
-
-    return false;
-}
+};
 
 /*######
 ## npc_isillien
@@ -1008,7 +1020,6 @@ void AddSC_western_plaguelands()
     pNewScript->GetAI = &GetAI_npc_taelan_fordring;
     pNewScript->pQuestAcceptNPC = &QuestAccept_npc_taelan_fordring;
     pNewScript->pQuestRewardedNPC = &QuestRewarded_npc_taelan_fordring;
-    pNewScript->pEffectDummyNPC = &EffectDummyCreature_npc_taelan_fordring;
     pNewScript->RegisterSelf();
 
     pNewScript = new Script;
@@ -1021,5 +1032,6 @@ void AddSC_western_plaguelands()
     pNewScript->GetAI = &GetAI_npc_tirion_fordring;
     pNewScript->RegisterSelf();
 
+    RegisterSpellScript<TaelanDeath>("spell_taelan_death");
     RegisterSpellScript<spell_placing_beacon_torch>("spell_placing_beacon_torch");
 }

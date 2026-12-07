@@ -84,7 +84,7 @@ namespace Movement
 
         if (args.velocity == 0.f) // ignore swim speed and flight speed because its not used in generic scripting - always possible to override
         {
-            args.velocity = unit.GetSpeed(MovementInfo::GetSpeedType(MovementFlags(moveFlags & ~(MOVEFLAG_FLYING | MOVEFLAG_SWIMMING))));
+            args.velocity = unit.GetSpeed(MovementInfo::GetSpeedType(MovementFlags(moveFlags & ~(MOVEFLAG_LEVITATING | MOVEFLAG_SWIMMING))));
             if (args.slowed != 0.f) // when set always > 0.5
                 args.velocity *= args.slowed;
         }
@@ -114,7 +114,7 @@ namespace Movement
         }
 
         PacketBuilder::WriteMonsterMove(move_spline, data);
-        unit.SendMessageToAllWhoSeeMe(data, true);
+        unit.SendMessageToAllWhoSeeMeMove(data, ObjectGuid());
 
         return move_spline.Duration();
     }
@@ -129,25 +129,29 @@ namespace Movement
 
         GenericTransport* transport = unit.GetTransport();
 
-        Location real_position(unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ(), unit.GetOrientation());
-
-        // If boarded use current local position
-        if (transport)
-            transport->CalculatePassengerOffset(real_position.x, real_position.y, real_position.z, &real_position.orientation);
-
-        // there is a big chane that current position is unknown if current state is not finalized, need compute it
-        // this also allows calculate spline position and update map position in much greater intervals
+        Location current_position;
         if (!move_spline.Finalized())
-            real_position = move_spline.ComputePosition();
+        {
+            // the spline is cleared below: the unit stays at its point on the spline, where clients see it stop
+            unit.UpdateSplinePosition(true);
+            unit.GetPosition(current_position.x, current_position.y, current_position.z, transport);
+        }
+        else
+        {
+            // current position, local when boarded
+            current_position = Location(unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ(), unit.GetOrientation());
+            if (transport)
+                transport->CalculatePassengerOffset(current_position.x, current_position.y, current_position.z, &current_position.orientation);
+        }
 
         if (args.path.empty())
         {
             // should i do the things that user should do?
-            MoveTo(real_position);
+            MoveTo(current_position);
         }
 
         // corrent first vertex
-        args.path[0] = real_position;
+        args.path[0] = current_position;
 
         args.splineId = splineCounter++;
 
@@ -164,17 +168,17 @@ namespace Movement
             data << transport->GetPackGUID();
         }
 
-        data << real_position.x << real_position.y << real_position.z;
+        data << current_position.x << current_position.y << current_position.z;
         data << move_spline.GetId();
         data << uint8(MonsterMoveStop);
-        unit.SendMessageToAllWhoSeeMe(data, true);
+        unit.SendMessageToAllWhoSeeMeMove(data, ObjectGuid());
     }
 
     MoveSplineInit::MoveSplineInit(Unit& m) : unit(m)
     {
         // mix existing state into new
         args.flags.runmode = !unit.m_movementInfo.HasMovementFlag(MOVEFLAG_WALK_MODE);
-        args.flags.flying = unit.m_movementInfo.HasMovementFlag((MovementFlags)(MOVEFLAG_CAN_FLY | MOVEFLAG_HOVER | MOVEFLAG_FLYING | MOVEFLAG_LEVITATING));
+        args.flags.flying = unit.m_movementInfo.HasMovementFlag((MovementFlags)(MOVEFLAG_CAN_FLY | MOVEFLAG_HOVER | MOVEFLAG_LEVITATING));
     }
 
     void MoveSplineInit::SetFacing(const WorldObject* target)

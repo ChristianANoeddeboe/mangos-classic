@@ -286,11 +286,8 @@ void Unit::ProcSkillsAndReactives(bool isVictim, Unit* target, uint32 procFlags,
             if (procEx & (PROC_EX_NORMAL_HIT | PROC_EX_CRITICAL_HIT | PROC_EX_MISS | PROC_EX_DODGE | PROC_EX_PARRY | PROC_EX_BLOCK))
             {
                 if (target->GetTypeId() != TYPEID_PLAYER && target->GetCreatureType() != CREATURE_TYPE_CRITTER)
-                    ((Player*)this)->UpdateCombatSkills(target, attType, isVictim);
+                    ((Player*)this)->UpdateCombatSkills(procEx, attType, isVictim);
             }
-            // Update defence if player is victim and parry/dodge/block
-            if (isVictim && procEx & (PROC_EX_DODGE | PROC_EX_PARRY | PROC_EX_BLOCK))
-                ((Player*)this)->UpdateDefense();
         }
         // If exist crit/parry/dodge/block need update aura state (for victim and attacker)
         if (procEx & (PROC_EX_CRITICAL_HIT | PROC_EX_PARRY | PROC_EX_DODGE | PROC_EX_BLOCK))
@@ -678,6 +675,42 @@ Unit::SpellProcEventTriggerCheck Unit::IsTriggeredAtSpellProcEvent(ProcExecution
 
     if (!canProc[EFFECT_INDEX_0] && !canProc[EFFECT_INDEX_1] && !canProc[EFFECT_INDEX_2])
         return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+    if (spellProto->HasAttribute(SPELL_ATTR_EX2_PROC_COOLDOWN_ON_FAILURE))
+    {
+        // a channel whose own hit can proc the aura makes the one roll of the channel itself: the spells it casts make none,
+        // also when the proc cooldown keeps the channel from rolling
+        if (data.spell && IsChanneledSpell(data.spell->m_spellInfo))
+            for (uint8 i = 0; i < MAX_EFFECT_INDEX; ++i)
+                if (Aura* aura = holder->m_auras[i])
+                    data.spell->RegisterAuraProc(aura);
+
+        // a failed roll arms the proc cooldown as a success does, so no roll is made while it runs
+        if (!holder->IsProcReady(GetMap()->GetCurrentClockTime()))
+            return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+        // the spells cast by a channel share one roll while it lasts, made by the first of them to get here
+        if (data.spell)
+        {
+            SpellEntry const* channelInfo = data.spell->GetTriggeredByAuraSpellInfo();
+            if (channelInfo && IsChanneledSpell(channelInfo))
+            {
+                Unit* caster = data.spell->GetCaster();
+                Spell* channel = caster ? caster->GetCurrentSpell(CURRENT_CHANNELED_SPELL) : nullptr;
+                if (!channel || channel->m_spellInfo->Id != channelInfo->Id)
+                    return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+                for (uint8 i = 0; i < MAX_EFFECT_INDEX; ++i)
+                    if (Aura* aura = holder->m_auras[i])
+                        if (channel->IsAuraProcced(aura))
+                            return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+                for (uint8 i = 0; i < MAX_EFFECT_INDEX; ++i)
+                    if (Aura* aura = holder->m_auras[i])
+                        channel->RegisterAuraProc(aura);
+            }
+        }
+    }
 
     if (roll_chance_f(chance))
         return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_OK;
@@ -1516,8 +1549,16 @@ SpellAuraProcResult Unit::HandleProcTriggerSpellAuraProc(ProcExecutionData& data
             // Need add combopoint AFTER finishing move (or they get dropped in finish phase)
             if (Spell* spell = GetCurrentSpell(CURRENT_GENERIC_SPELL))
             {
-                spell->AddTriggeredSpell(trigger_spell_id);
-                return SPELL_AURA_PROC_OK;
+                // Only trigger if you are not the target (Slice and Dice casts twice,
+                // ignore on you, keep on target)
+                if (pVictim->GetObjectGuid() != GetObjectGuid()) 
+                {
+                    spell->AddTriggeredSpell(trigger_spell_id);
+                    return SPELL_AURA_PROC_OK;
+                }
+                // player is target, ignore
+                else         
+                    return SPELL_AURA_PROC_FAILED;
             }
             return SPELL_AURA_PROC_FAILED;
         }
@@ -1613,15 +1654,6 @@ SpellAuraProcResult Unit::HandleOverrideClassScriptAuraProc(ProcExecutionData& d
             // Check that only priest class can proc it is done in Spell::CheckTargetScript() for aura 23401
             if (IsSpellHaveEffect(spellInfo, SPELL_EFFECT_HEAL))
                 triggered_spell_id = 23402;
-            break;
-        }
-        case 4086:                                          // Improved Mend Pet (Rank 1)
-        case 4087:                                          // Improved Mend Pet (Rank 2)
-        {
-            if (!roll_chance_i(triggerAmount))
-                return SPELL_AURA_PROC_FAILED;
-
-            triggered_spell_id = 24406;
             break;
         }
         case 4309:
@@ -1732,6 +1764,16 @@ SpellAuraProcResult Unit::HandleInvisibilityAuraProc(ProcExecutionData& data)
         return SPELL_AURA_PROC_FAILED;
 
     RemoveAurasDueToSpell(triggeredByAura->GetId());
+    return SPELL_AURA_PROC_OK;
+}
+
+SpellAuraProcResult Unit::HandleNULLProc(ProcExecutionData& data)
+{
+    // no proc handler for this aura type, its proc only spends a charge
+    // but the charges of an aura with a spell modifier are spent by the spells that use the modifier
+    if (data.triggeredByAura->GetHolder()->HasChargedSpellModifier())
+        return SPELL_AURA_PROC_CANT_TRIGGER;
+
     return SPELL_AURA_PROC_OK;
 }
 

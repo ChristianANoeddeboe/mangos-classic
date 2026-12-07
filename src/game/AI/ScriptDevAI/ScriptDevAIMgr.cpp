@@ -25,7 +25,6 @@ void FillSpellSummary();
 void LoadDatabase()
 {
     // Load content
-    // pSystemMgr.LoadVersion(); // currently we are not checking for version; function to be completely removed in the future
     pSystemMgr.LoadScriptTexts();
     pSystemMgr.LoadScriptTextsCustom();
     pSystemMgr.LoadScriptGossipTexts();
@@ -398,16 +397,6 @@ bool ScriptDevAIMgr::OnItemLoot(Player* pPlayer, Item* pItem, bool apply)
         return false;
 
     return pTempScript->pItemLoot(pPlayer, pItem, apply);
-}
-
-bool ScriptDevAIMgr::OnEffectDummy(Unit* pCaster, uint32 spellId, SpellEffectIndex effIndex, Creature* pTarget, ObjectGuid originalCasterGuid)
-{
-    Script* pTempScript = GetScript(pTarget->GetScriptId());
-
-    if (!pTempScript || !pTempScript->pEffectDummyNPC)
-        return false;
-
-    return pTempScript->pEffectDummyNPC(pCaster, spellId, effIndex, pTarget, originalCasterGuid);
 }
 
 InstanceData* ScriptDevAIMgr::CreateInstanceData(Map* pMap)

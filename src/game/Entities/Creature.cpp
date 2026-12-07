@@ -146,9 +146,8 @@ Creature::Creature(CreatureSubtype subtype) : Unit(),
     m_isInvisible(false), m_ignoreMMAP(false), m_forceAttackingCapability(false),
     m_settings(this),
     m_countSpawns(false),
-    m_creatureGroup(nullptr), m_imposedCooldown(false), m_healthMultiplier(1.f),
-    m_creatureInfo(nullptr), m_mountInfo(nullptr),
-    m_combatOnlyStealth(false)
+    m_creatureGroup(nullptr), m_imposedCooldown(false), m_delayedPetSpells(false), m_healthMultiplier(1.f), m_damageMultiplier(1.f), m_baseAP(0), m_baseRAP(0),
+    m_creatureInfo(nullptr), m_mountInfo(nullptr)
 {
     m_valuesCount = UNIT_END;
 
@@ -157,6 +156,8 @@ Creature::Creature(CreatureSubtype subtype) : Unit(),
 
 Creature::~Creature()
 {
+    if (GetVisibilityData().IsLargeVisibility())
+        printf("");
     CleanupsBeforeDelete();
 }
 
@@ -271,7 +272,6 @@ void Creature::RemoveCorpse(bool inPlace)
 
     m_corpseExpirationTime = TimePoint();
     SetDeathState(DEAD);
-    UpdateObjectVisibility();
 
     delete m_loot;
     m_loot = nullptr;
@@ -303,14 +303,9 @@ void Creature::RemoveCorpse(bool inPlace)
     GetRespawnCoord(x, y, z, &o);
     GetMap()->CreatureRelocation(this, x, y, z, o);
 
-    // forced recreate creature object at clients
-    UnitVisibility currentVis = GetVisibility();
-    SetVisibility(VISIBILITY_REMOVE_CORPSE);
-    UpdateObjectVisibility();
-    SetVisibility(currentVis);                              // restore visibility state
-    UpdateObjectVisibility();
-
-    if (IsUsingNewSpawningSystem())
+    if (!IsUsingNewSpawningSystem()) // schedule out of range
+        ScheduleOutOfRangeOnClientsIAmAt();
+    else
         AddObjectToRemoveList();
 }
 
@@ -505,6 +500,9 @@ bool Creature::InitEntry(uint32 Entry, CreatureData const* data /*=nullptr*/, Ga
 
 bool Creature::UpdateEntry(uint32 Entry, const CreatureData* data /*=nullptr*/, GameEventCreatureData const* eventData /*=nullptr*/, bool preserveHPAndPower /*=true*/)
 {
+    // the immunity set belongs to the current template
+    ClearImmunitiesSet();
+
     if (!InitEntry(Entry, data, eventData))
         return false;
 
@@ -515,7 +513,8 @@ bool Creature::UpdateEntry(uint32 Entry, const CreatureData* data /*=nullptr*/, 
     if (preserveHPAndPower)
     {
         uint32 healthPercent = GetHealthPercent();
-        SelectLevel();
+        // a creature keeps its level when its entry changes, spawn data (game event) draws a new one
+        SelectLevel(data ? USE_DEFAULT_DATABASE_LEVEL : GetLevel());
         SetHealthPercent(healthPercent);
     }
     else
@@ -593,8 +592,7 @@ bool Creature::UpdateEntry(uint32 Entry, const CreatureData* data /*=nullptr*/, 
     m_ignoreMMAP = (GetCreatureInfo()->ExtraFlags & CREATURE_EXTRA_FLAG_MMAP_FORCE_DISABLE) != 0;
     m_countSpawns = (GetCreatureInfo()->ExtraFlags & CREATURE_EXTRA_FLAG_COUNT_SPAWNS) != 0;
 
-    if (IsWorldBoss())
-        ApplySpellImmune(nullptr, IMMUNITY_STATE, SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE, true);
+    ApplySpellImmune(nullptr, IMMUNITY_STATE, SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE, IsWorldBoss());
 
     SetCanModifyStats(true);
     UpdateAllStats();
@@ -611,7 +609,15 @@ bool Creature::UpdateEntry(uint32 Entry, const CreatureData* data /*=nullptr*/, 
     else // legacy compatibility
         SetSpellList(Entry * 100 + 0);
     UpdateImmunitiesSet(0);
+    SetAOEImmune(false);
+    SetChainImmune(false);
     if (IsCritter()) // meant to be also settable per creature immunity set
+        SetChainImmune(true);
+
+    if ((CreatureImmunityFlags(GetCreatureInfo()->ImmunityFlags) & CreatureImmunityFlags::AREA_EFFECT_IMMUNE) != CreatureImmunityFlags(0))
+        SetAOEImmune(true);
+
+    if ((CreatureImmunityFlags(GetCreatureInfo()->ImmunityFlags) & CreatureImmunityFlags::CHAIN_EFFECT_IMMUNE) != CreatureImmunityFlags(0))
         SetChainImmune(true);
 
     // if eventData set then event active and need apply spell_start
@@ -635,13 +641,12 @@ bool Creature::UpdateEntry(uint32 Entry, const CreatureData* data /*=nullptr*/, 
 
 void Creature::ResetEntry(bool respawn)
 {
-    bool isPet = GetObjectGuid().GetHigh() == HIGHGUID_PET;
-    CreatureData const* data = isPet ? nullptr : sObjectMgr.GetCreatureData(GetDbGuid());
-    GameEventCreatureData const* eventData = isPet ? nullptr : sGameEventMgr.GetCreatureUpdateDataForActiveEvent(GetDbGuid());
+    CreatureData const* data = GetCreatureData();
+    GameEventCreatureData const* eventData = data ? sGameEventMgr.GetCreatureUpdateDataForActiveEvent(GetDbGuid()) : nullptr;
 
     if (respawn)
     {
-        uint32 newEntry = isPet ? 0 : sObjectMgr.GetRandomCreatureEntry(GetDbGuid());
+        uint32 newEntry = data ? sObjectMgr.GetRandomCreatureEntry(GetDbGuid()) : 0;
         if (newEntry)
         {
             UpdateEntry(newEntry, data, eventData, false);
@@ -652,6 +657,13 @@ void Creature::ResetEntry(bool respawn)
     }
     else
         UpdateEntry(m_originalEntry, data, eventData, false);
+}
+
+void Creature::StartSpawnRelayScript(CreatureData const* data)
+{
+    // a creature respawning in place keeps its scheduled scripts: a relay still running is not started twice
+    if (data && data->spawnTemplate->relayId)
+        GetMap()->ScriptsStart(SCRIPT_TYPE_RELAY, data->spawnTemplate->relayId, this, nullptr, Map::SCRIPT_EXEC_PARAM_UNIQUE_BY_SOURCE);
 }
 
 uint32 Creature::ChooseDisplayId(const CreatureInfo* cinfo, const CreatureData* data /*= nullptr*/, GameEventCreatureData const* eventData /*=nullptr*/)
@@ -748,15 +760,16 @@ void Creature::Update(const uint32 diff)
                 if (GetObjectGuid().GetHigh() != HIGHGUID_PET)
                     if (uint16 poolid = sPoolMgr.IsPartOfAPool<Creature>(GetDbGuid()))
                         sPoolMgr.UpdatePool<Creature>(*GetMap()->GetPersistentState(), poolid, GetDbGuid());
+
+                // not when the pool has just replaced it by another of its creatures
+                if (!GetMap()->IsInRemoveList(this))
+                    StartSpawnRelayScript(GetCreatureData());
             }
             break;
         }
         case CORPSE:
         {
             Unit::Update(diff);
-
-            if (m_loot)
-                m_loot->Update();
 
             if (IsCorpseExpired())
                 RemoveCorpse();
@@ -775,6 +788,9 @@ void Creature::Update(const uint32 diff)
             // Creature can be dead after unit update
             if (IsAlive())
                 RegenerateAll(diff);
+
+            if (m_delayedPetSpells && !ItsNewObject()) // after being added to world
+                TriggerDelayedPetSpells();
 
             break;
         }
@@ -1064,11 +1080,6 @@ bool Creature::CanTrainAndResetTalentsOf(Player* pPlayer) const
            && pPlayer->getClass() == GetCreatureInfo()->TrainerClass;
 }
 
-bool Creature::isInvisibleForAlive() const
-{
-    return GetSettings().HasFlag(CreatureStaticFlags::VISIBLE_TO_GHOSTS);
-}
-
 void Creature::PrepareBodyLootState(Unit* killer)
 {
     // if can weild loot - already generated on spawn
@@ -1312,19 +1323,21 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
 
     float damageMod = _GetDamageMod(rank);
     float damageMulti = cinfo->DamageMultiplier * damageMod;
+    float damageMultiOLD = cinfo->DamageMultiplierOLD * damageMod;
     bool usedDamageMulti = false;
 
     if (CreatureClassLvlStats const* cCLS = sObjectMgr.GetCreatureClassLvlStats(level, cinfo->UnitClass))
     {
         // Use Creature Stats to calculate stat values
 
-        if (cinfo->HealthMultiplier >= 0)
+        // a negative ArmorMultiplier takes health, mana, armor and damage from the old fields
+        if (cinfo->HealthMultiplier >= 0 && cinfo->ArmorMultiplier >= 0)
             health = cCLS->BaseHealth;
         // health
         if (cinfo->HealthMultiplier > 0)
             healthMultiplier = cinfo->HealthMultiplier;
 
-        if (cinfo->PowerMultiplier >= 0)
+        if (cinfo->PowerMultiplier >= 0 && cinfo->ArmorMultiplier >= 0)
             mana = cCLS->BaseMana;
         // mana
         if (cinfo->PowerMultiplier > 0)
@@ -1338,12 +1351,21 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
         if (cinfo->DamageMultiplier >= 0 && cinfo->ArmorMultiplier >= 0)
         {
             usedDamageMulti = true;
-            mainMinDmg = ((cCLS->BaseDamage * cinfo->DamageVariance) + (cCLS->BaseMeleeAttackPower / 14.0f)) * (cinfo->MeleeBaseAttackTime / 1000.0f) * damageMulti;
-            mainMaxDmg = ((cCLS->BaseDamage * cinfo->DamageVariance * 1.5f) + (cCLS->BaseMeleeAttackPower / 14.0f)) * (cinfo->MeleeBaseAttackTime / 1000.0f) * damageMulti;
+            mainMinDmg = ((cCLS->BaseDamage - cCLS->BaseDamage * (cinfo->DamageVariance / 2)));
+            auto modifiedMainMinDmg = (mainMinDmg + (cCLS->BaseMeleeAttackPower / 14.0f)) * damageMulti;
+            mainMaxDmg = (cCLS->BaseDamage + cCLS->BaseDamage * (cinfo->DamageVariance / 2));
+            auto modifiedMainMaxDmg = ( + (cCLS->BaseMeleeAttackPower / 14.0f)) * damageMulti;
             offMinDmg = mainMinDmg; // Unitmod handles 50%
             offMaxDmg = mainMaxDmg;
-            minRangedDmg = ((cCLS->BaseDamage * cinfo->DamageVariance) + (cCLS->BaseRangedAttackPower / 14.0f)) * (cinfo->RangedBaseAttackTime / 1000.0f) * damageMulti;
-            maxRangedDmg = ((cCLS->BaseDamage * cinfo->DamageVariance * 1.5f) + (cCLS->BaseRangedAttackPower / 14.0f)) * (cinfo->RangedBaseAttackTime / 1000.0f) * damageMulti;
+            minRangedDmg = (cCLS->BaseDamage - cCLS->BaseDamage * (cinfo->DamageVariance / 2));
+            auto modifiedMinRangedDmg = ( + (cCLS->BaseRangedAttackPower / 14.0f)) * damageMulti;
+            maxRangedDmg = (cCLS->BaseDamage + cCLS->BaseDamage * (cinfo->DamageVariance / 2));
+            auto modifiedMaxRangedDmg = ( + (cCLS->BaseRangedAttackPower / 14.0f)) * damageMulti;
+
+            auto oldMainMinDmg = ((cCLS->BaseDamageOLD * cinfo->DamageVarianceOLD) + (cCLS->BaseMeleeAttackPower / 14.0f)) * (cinfo->MeleeBaseAttackTime / 1000.0f) * damageMultiOLD;
+            auto oldMainMaxDmg = ((cCLS->BaseDamageOLD * cinfo->DamageVarianceOLD * 1.5f) + (cCLS->BaseMeleeAttackPower / 14.0f)) * (cinfo->MeleeBaseAttackTime / 1000.0f) * damageMultiOLD;
+
+            // printf("CLS DIFF OLD %f NEW %f\n", (oldMainMinDmg + oldMainMaxDmg) / 2, (mainMinDmg + mainMaxDmg) / 2);
 
             // attack power (not sure about the next line)
             meleeAttackPwr = cCLS->BaseMeleeAttackPower;
@@ -1363,26 +1385,32 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
             spirit = cCLS->Spirit * cinfo->SpiritMultiplier;
     }
 
-    if (!usedDamageMulti || armor == -1.f) // some field needs to default to old db fields
+    if (!usedDamageMulti || health == static_cast<uint32>(-1) || mana == static_cast<uint32>(-1) || armor == -1.f) // some field needs to default to old db fields
     {
         if (forcedLevel == USE_DEFAULT_DATABASE_LEVEL || (forcedLevel >= minlevel && forcedLevel <= maxlevel))
         {
             // Use old style to calculate stat values
             float rellevel = maxlevel == minlevel ? 0 : (float(level - minlevel)) / (maxlevel - minlevel);
 
-            // health, mana and armor
-            if (armor == -1.f)
+            // health
+            if (health == static_cast<uint32>(-1))
             {
                 uint32 minhealth = std::min(cinfo->MaxLevelHealth, cinfo->MinLevelHealth);
                 uint32 maxhealth = std::max(cinfo->MaxLevelHealth, cinfo->MinLevelHealth);
                 health = uint32(minhealth + uint32(rellevel * (maxhealth - minhealth)));
+            }
 
+            // mana
+            if (mana == static_cast<uint32>(-1))
+            {
                 uint32 minmana = std::min(cinfo->MaxLevelMana, cinfo->MinLevelMana);
                 uint32 maxmana = std::max(cinfo->MaxLevelMana, cinfo->MinLevelMana);
                 mana = minmana + uint32(rellevel * (maxmana - minmana));
-
-                armor = cinfo->Armor;
             }
+
+            // armor
+            if (armor == -1.f)
+                armor = cinfo->Armor;
 
             // damage
             if (!usedDamageMulti)
@@ -1431,7 +1459,7 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
             case POWER_MANA:        maxValue = mana; break;
             case POWER_RAGE:        maxValue = 0; break;
             case POWER_FOCUS:       maxValue = POWER_FOCUS_DEFAULT; break;
-            case POWER_ENERGY:      maxValue = 0; break;
+            case POWER_ENERGY:      maxValue = POWER_ENERGY_DEFAULT; break;
             case POWER_HAPPINESS:   maxValue = POWER_HAPPINESS_DEFAULT; break;
         }
 
@@ -1462,8 +1490,8 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
     SetBaseWeaponDamage(RANGED_ATTACK, MAXDAMAGE, maxRangedDmg);
 
     // attack power
-    SetModifierValue(UNIT_MOD_ATTACK_POWER, BASE_VALUE, meleeAttackPwr * damageMod);
-    SetModifierValue(UNIT_MOD_ATTACK_POWER_RANGED, BASE_VALUE, rangedAttackPwr * damageMod);
+    m_baseAP = meleeAttackPwr;
+    m_baseRAP = rangedAttackPwr;
 
     // primary attributes
     SetCreateStat(STAT_STRENGTH, strength);
@@ -1474,6 +1502,7 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
 
     // multipliers
     m_healthMultiplier = healthMultiplier;
+    m_damageMultiplier = damageMulti;
     SetModifierValue(UnitMods(UNIT_MOD_MANA + (int)GetPowerType()), TOTAL_PCT, powerMultiplier);
 
     UpdateAllStats();
@@ -1593,8 +1622,32 @@ void Creature::SetMountInfo(CreatureInfo const* info)
     m_mountInfo = info;
 }
 
+void Creature::TriggerDelayedPetSpells()
+{
+    Player* player = const_cast<Player*>(GetControllingPlayer());
+    if (!player)
+        return;
+
+    // a unit released before this first update has no controls to give
+    if (!HasCharmer(player->GetObjectGuid()))
+    {
+        m_delayedPetSpells = false;
+        return;
+    }
+
+    player->SetCharm(this);                                    // save guid of charmed creature
+    player->PossessSpellInitialize();                          // TODO: Meant to be after update object with the uf flag
+
+    ForceValuesUpdateForFlag(UF_FLAG_OWNER_ONLY);
+
+    m_delayedPetSpells = false;
+}
+
 bool Creature::CreateFromProto(uint32 dbGuid, uint32 guidlow, CreatureInfo const* cinfo, const CreatureData* data /*=nullptr*/, GameEventCreatureData const* eventData /*=nullptr*/)
 {
+    if (!guidlow)                                           // no free map guid counter, already logged
+        return false;
+
     m_originalEntry = cinfo->Entry;
 
     uint32 newEntry = cinfo->Entry;
@@ -1621,16 +1674,20 @@ bool Creature::LoadFromDB(uint32 dbGuid, Map* map, uint32 newGuid, uint32 forced
             return false;
     }
 
-    uint32 entry = forcedEntry ? forcedEntry : data->id;
+    uint32 entry = forcedEntry;
 
     SpawnGroupEntry* groupEntry = map->GetMapDataContainer().GetSpawnGroupByGuid(dbGuid, TYPEID_UNIT); // use dynguid by default \o/
     CreatureGroup* group = nullptr;
     if (groupEntry)
     {
         group = static_cast<CreatureGroup*>(map->GetSpawnManager().GetSpawnGroup(groupEntry->Id));
+        // a member loaded with its grid takes the entry its group chose for it, as when the group spawns it
         if (!entry)
             entry = group->GetGuidEntry(dbGuid);
     }
+
+    if (!entry)
+        entry = data->id;
 
     // get data for dual spawn instances - spawn group precedes it because
     if (entry == 0)
@@ -1663,7 +1720,7 @@ bool Creature::LoadFromDB(uint32 dbGuid, Map* map, uint32 newGuid, uint32 forced
     }
 
     if (dynguid || newGuid == 0)
-        newGuid = map->GenerateLocalLowGuid(cinfo->GetHighGuid());
+        newGuid = map->GenerateLocalLowGuid(cinfo->GetHighGuid(), cinfo->Entry);
 
     CreatureCreatePos pos(map, data->posX, data->posY, data->posZ, data->orientation);
 
@@ -1733,8 +1790,7 @@ bool Creature::LoadFromDB(uint32 dbGuid, Map* map, uint32 newGuid, uint32 forced
 
     AIM_Initialize();
 
-    if (data && data->spawnTemplate->relayId)
-        GetMap()->ScriptsStart(SCRIPT_TYPE_RELAY, data->spawnTemplate->relayId, this, nullptr);
+    StartSpawnRelayScript(data);
 
     // Creature Linking, Initial load is handled like respawn
     if (m_isCreatureLinkingTrigger && IsAlive())
@@ -1905,9 +1961,24 @@ void Creature::SetDeathState(DeathState s)
 
     if (s == JUST_ALIVED)
     {
-        clearUnitState(static_cast<uint32>(UNIT_STAT_ALL_STATE));
+        // The AI and the root it holds (SESSILE, scripts) outlive the respawn: every
+        // other state is cleared, and the root flags when no root remains, with no
+        // packet: clients receive the respawned creature in a create block
+        const uint32 aiRoot = hasUnitState(UNIT_STAT_AI_ROOT) ? (UNIT_STAT_AI_ROOT | UNIT_STAT_ROOT) : 0;
+        clearUnitState(static_cast<uint32>(UNIT_STAT_ALL_STATE) & ~aiRoot);
+        if (!IsImmobilizedState())
+            SetMoveRootFlags(false);
 
         Unit::SetDeathState(ALIVE);
+
+        // Cleared before ResetEntry, which sets the faction and unit flags of the spawn
+        if (GetTemporaryFactionFlags() & TEMPFACTION_RESTORE_RESPAWN)
+            ClearTemporaryFaction();
+
+        // A respawned creature stands with no emote state, unless
+        // ResetEntry, *addon or its script gives the spawn its own
+        SetStandState(UNIT_STAND_STATE_STAND);
+        HandleEmoteState(0);
 
         SetWalk(true, true);
         ResetEntry(true);
@@ -1920,19 +1991,18 @@ void Creature::SetDeathState(DeathState s)
             SetLootRecipient(GetCreator());
         else
             SetLootRecipient(nullptr);
-        if (GetTemporaryFactionFlags() & TEMPFACTION_RESTORE_RESPAWN)
-            ClearTemporaryFaction();
 
         SetMeleeDamageSchool(SpellSchools(GetCreatureInfo()->DamageSchool));
 
         // Dynamic flags may be adjusted by spells. Clear them
         // first and let spell from *addon apply where needed.
         SetUInt32Value(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_NONE);
+        uint32 npcFlags = GetUInt32Value(UNIT_NPC_FLAGS);   // spawn data or template flags, set by ResetEntry
         LoadCreatureAddon(true);
 
         // Flags after LoadCreatureAddon. Any spell in *addon
         // will not be able to adjust these.
-        SetUInt32Value(UNIT_NPC_FLAGS, GetCreatureInfo()->NpcFlags);
+        SetUInt32Value(UNIT_NPC_FLAGS, npcFlags);
         RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SKINNABLE);
 
         i_motionMaster.Initialize();
@@ -1981,7 +2051,7 @@ bool Creature::IsImmuneToSpell(SpellEntry const* spellInfo, bool castOnSelf, uin
 
     if (!castOnSelf)
     {
-        if (GetCreatureInfo()->MechanicImmuneMask & (1 << (spellInfo->Mechanic - 1)))
+        if (GetCreatureInfo()->MechanicImmuneMask & convertEnumToFlag(spellInfo->Mechanic))
             return true;
 
         if (GetCreatureInfo()->SchoolImmuneMask & (1 << spellInfo->School))
@@ -2001,7 +2071,7 @@ bool Creature::IsImmuneToDamage(SpellSchoolMask meleeSchoolMask)
 
 bool Creature::IsImmuneToSpellEffect(SpellEntry const* spellInfo, SpellEffectIndex index, bool castOnSelf) const
 {
-    if (!castOnSelf && GetCreatureInfo()->MechanicImmuneMask & (1 << (spellInfo->EffectMechanic[index] - 1)))
+    if (!castOnSelf && GetCreatureInfo()->MechanicImmuneMask & convertEnumToFlag(spellInfo->EffectMechanic[index]))
         return true;
 
     return Unit::IsImmuneToSpellEffect(spellInfo, index, castOnSelf);
@@ -2166,6 +2236,47 @@ void Creature::CallAssistance(Unit* enemy)
         if (GetCreatureInfo()->CallForHelp > 0)
             radius = GetCreatureInfo()->CallForHelp;
         AI()->SendAIEventAround(AI_EVENT_CALL_ASSISTANCE, enemy, sWorld.getConfig(CONFIG_UINT32_CREATURE_FAMILY_ASSISTANCE_DELAY), radius);
+    }
+}
+
+std::pair<bool, GuidVector> Creature::MarkCallAssistanceOnPull(Unit* enemy)
+{
+    if (m_AlreadyCallAssistance)
+        return {false, GuidVector()};
+
+    SetNoCallAssistance(true);
+
+    if (!CanCallForAssistance())
+        return {false, GuidVector()};
+
+    float radius = sWorld.getConfig(CONFIG_FLOAT_CREATURE_FAMILY_ASSISTANCE_RADIUS);
+    if (GetCreatureInfo()->CallForHelp > 0)
+        radius = GetCreatureInfo()->CallForHelp;
+
+    CreatureList receiverList;
+    MaNGOS::AnyAssistCreatureInRangeCheck u_check(this, enemy, radius);
+    MaNGOS::CreatureListSearcher<MaNGOS::AnyAssistCreatureInRangeCheck> searcher(receiverList, u_check);
+    Cell::VisitAllObjects(this, searcher, radius);
+    GuidVector guids;
+    for (Creature* creature : receiverList)
+        guids.push_back(creature->GetObjectGuid());
+    return {true, guids};
+}
+
+void Creature::CallAssistanceOnPull(Unit* enemy, GuidVector const& receiverList)
+{
+    if (enemy && !HasCharmer())
+    {
+        MANGOS_ASSERT(AI());
+
+        for (ObjectGuid receiverGuid : receiverList)
+        {
+            if (Creature* receiver = GetMap()->GetAnyTypeCreature(receiverGuid))
+            {
+                receiver->AI()->ReceiveAIEvent(AI_EVENT_CALL_ASSISTANCE, this, enemy, 0);
+                receiver->AI()->HandleAssistanceCall(this, enemy); // Special case for type 0 (call-assistance)
+            }
+        }
     }
 }
 
@@ -2423,16 +2534,26 @@ void Creature::UpdateImmunitiesSet(uint32 immunitySet)
     if (!set)
         return;
 
-    if (auto oldSet = sObjectMgr.GetCreatureImmunitySet(GetCreatureInfo()->Entry, m_immunitySet))
-    {
-        for (auto& data : *oldSet)
-            ApplySpellImmune(nullptr, data.type, data.value, false);
-    }
+    ClearImmunitiesSet();
 
     for (auto& data : *set)
         ApplySpellImmune(nullptr, data.type, data.value, true);
 
     m_immunitySet = immunitySet;
+}
+
+void Creature::ClearImmunitiesSet()
+{
+    if (m_immunitySet == UINT32_MAX)
+        return;
+
+    if (auto set = sObjectMgr.GetCreatureImmunitySet(GetCreatureInfo()->Entry, m_immunitySet))
+    {
+        for (auto& data : *set)
+            ApplySpellImmune(nullptr, data.type, data.value, false);
+    }
+
+    m_immunitySet = UINT32_MAX;
 }
 
 time_t Creature::GetRespawnTimeEx() const
@@ -2692,11 +2813,16 @@ void Creature::FillGuidsListFromThreatList(GuidVector& guids, uint32 maxamount /
         guids.push_back((*itr)->getUnitGuid());
 }
 
+CreatureData const* Creature::GetCreatureData() const
+{
+    if (GetObjectGuid().GetHigh() == HIGHGUID_PET)          // pets have guidlow that is conflicting with normal guidlows
+        return nullptr;
+    return sObjectMgr.GetCreatureData(GetDbGuid());
+}
+
 bool Creature::HasStaticDBSpawnData() const
 {
-    if (GetObjectGuid().GetHigh() == HIGHGUID_PET)
-        return false;
-    return sObjectMgr.GetCreatureData(GetDbGuid()) != nullptr;
+    return GetCreatureData() != nullptr;
 }
 
 void Creature::SetVirtualItem(VirtualItemSlot slot, uint32 item_id)
@@ -2807,7 +2933,7 @@ void Creature::SetLootStatus(CreatureLootStatus status, bool forced)
             RemoveFlag(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE);
             break;
         case CREATURE_LOOT_STATUS_SKIN_AVAILABLE:
-            SetFlag(UNIT_FIELD_FLAGS, UNIT_DYNFLAG_LOOTABLE);
+            SetFlag(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE);
             RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SKINNABLE);
             break;
         case CREATURE_LOOT_STATUS_PICKPOCKETED:
@@ -3051,6 +3177,14 @@ void Creature::RegisterHitBySpell(uint32 spellId)
 void Creature::ResetSpellHitCounter()
 {
     m_hitBySpells.clear();
+}
+
+uint32 Creature::GetNextUpdateTime()
+{
+    if (!HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PLAYER_CONTROLLED) && m_deathState != ALIVE)
+        return 500;
+
+    return WorldObject::GetNextUpdateTime();
 }
 
 void Creature::Heartbeat()

@@ -51,7 +51,7 @@ enum CreatureFlagsExtra
     CREATURE_EXTRA_FLAG_NO_PARRY               = 0x00000004,       // 4 creature can't parry
     CREATURE_EXTRA_FLAG_NO_PARRY_HASTEN        = 0x00000008,       // 8 creature can't counter-attack at parry
     CREATURE_EXTRA_FLAG_NO_BLOCK               = 0x00000010,       // 16 creature can't block
-    CREATURE_EXTRA_FLAG_UNUSED                 = 0x00000020,       // 32
+    CREATURE_EXTRA_FLAG_RUN_DURING_WANDER      = 0x00000020,       // 32 15% chance during wander (random movement)
     CREATURE_EXTRA_FLAG_UNUSED2                = 0x00000040,       // 64
     CREATURE_EXTRA_FLAG_INVISIBLE              = 0x00000080,       // 128 creature is always invisible for player (mostly trigger creatures)
     CREATURE_EXTRA_FLAG_UNUSED3                = 0x00000100,       // 256
@@ -152,6 +152,7 @@ struct CreatureInfo
     uint32  KillCredit[MAX_KILL_CREDIT];
     uint32  MechanicImmuneMask;
     uint32  SchoolImmuneMask;
+    uint32  ImmunityFlags;
     int32   ResistanceHoly;
     int32   ResistanceFire;
     int32   ResistanceNature;
@@ -177,6 +178,8 @@ struct CreatureInfo
     uint32  Civilian;
     char const* AIName;
     uint32  ScriptID;
+    float DamageMultiplierOLD;
+    float DamageVarianceOLD;
 
     // helpers
     static HighGuid GetHighGuid()
@@ -185,6 +188,9 @@ struct CreatureInfo
     }
 
     ObjectGuid GetObjectGuid(uint32 lowguid) const { return ObjectGuid(GetHighGuid(), Entry, lowguid); }
+
+    // the templates used instead of this one on a map of a higher difficulty, none in this version
+    std::vector<uint32> GetDifficultyEntries() const { return {}; }
 
     SkillType GetRequiredLootSkill() const
     {
@@ -204,6 +210,36 @@ struct CreatureInfo
     bool HasFlag(CreatureTypeFlags flags) const
     {
         return bool(CreatureTypeFlags(TypeFlags) & flags);
+    }
+
+    bool HasFlag(CreatureStaticFlags flags) const
+    {
+        return bool(CreatureStaticFlags(StaticFlags) & flags);
+    }
+
+    bool HasFlag(CreatureStaticFlags2 flags) const
+    {
+        return bool(CreatureStaticFlags2(StaticFlags2) & flags);
+    }
+
+    bool HasFlag(CreatureStaticFlags3 flags) const
+    {
+        return bool(CreatureStaticFlags3(StaticFlags3) & flags);
+    }
+
+    bool HasFlag(CreatureStaticFlags4 flags) const
+    {
+        return bool(CreatureStaticFlags4(StaticFlags4) & flags);
+    }
+
+    bool IsLargeOrBiggerCreature() const
+    {
+        return HasFlag(CreatureStaticFlags::LARGE_AOI) || HasFlag(CreatureStaticFlags3::GIGANTIC_AOI) || HasFlag(CreatureStaticFlags3::INFINITE_AOI);
+    }
+
+    bool HasFlag(CreatureFlagsExtra flags) const
+    {
+        return bool(ExtraFlags & flags);
     }
 };
 
@@ -308,6 +344,7 @@ struct CreatureClassLvlStats
     uint32  BaseHealth;
     uint32  BaseMana;
     float   BaseDamage;
+    float   BaseDamageOLD;
     float   BaseMeleeAttackPower;
     float   BaseRangedAttackPower;
     uint32  BaseArmor;
@@ -560,7 +597,7 @@ class Creature : public Unit
     public:
 
         explicit Creature(CreatureSubtype subtype = CREATURE_SUBTYPE_GENERIC);
-        virtual ~Creature();
+        virtual ~Creature() override;
 
         void AddToWorld() override;
         void RemoveFromWorld() override;
@@ -575,6 +612,7 @@ class Creature : public Unit
         void SelectLevel(uint32 forcedLevel = USE_DEFAULT_DATABASE_LEVEL);
         void LoadEquipment(uint32 equip_entry, bool force = false);
 
+        CreatureData const* GetCreatureData() const;        // data of the `creature` table, nullptr if not listed there
         bool HasStaticDBSpawnData() const;                  // listed in `creature` table and have fixed in DB guid
 
         char const* GetSubName() const { return GetCreatureInfo()->SubName; }
@@ -589,11 +627,6 @@ class Creature : public Unit
         bool IsTotem() const { return m_subtype == CREATURE_SUBTYPE_TOTEM; }
         bool IsTemporarySummon() const { return m_subtype == CREATURE_SUBTYPE_TEMPORARY_SUMMON; }
         bool IsCritter() const { return m_creatureInfo->CreatureType == CREATURE_TYPE_CRITTER; }
-
-#ifdef BUILD_DEPRECATED_PLAYERBOT
-        // Adds functionality to load/unload bots from NPC, also need to apply SQL scripts
-        void LoadBotMenu(Player* pPlayer);
-#endif
 
         bool IsCorpse() const { return GetDeathState() == CORPSE; }
         bool IsDespawned() const { return GetDeathState() == DEAD; }
@@ -611,11 +644,10 @@ class Creature : public Unit
         bool CanSwim() const override { return (GetCreatureInfo()->InhabitType & INHABIT_WATER) != 0; }
         bool IsSwimming() const { return m_movementInfo.HasMovementFlag(MOVEFLAG_SWIMMING); }
         bool CanFly() const override { return (GetCreatureInfo()->InhabitType & INHABIT_AIR) || m_movementInfo.HasMovementFlag((MovementFlags)(MOVEFLAG_LEVITATING | MOVEFLAG_HOVER | MOVEFLAG_CAN_FLY)); }
-        bool IsFlying() const override { return m_movementInfo.HasMovementFlag((MovementFlags)(MOVEFLAG_FLYING | MOVEFLAG_HOVER | MOVEFLAG_LEVITATING)); }
+        bool IsFlying() const override { return m_movementInfo.HasMovementFlag((MovementFlags)(MOVEFLAG_HOVER | MOVEFLAG_LEVITATING)); }
         bool IsTrainerOf(Player* pPlayer, bool msg) const;
         bool CanInteractWithBattleMaster(Player* pPlayer, bool msg) const;
         bool CanTrainAndResetTalentsOf(Player* pPlayer) const;
-        bool isInvisibleForAlive() const override;
 
         void FillGuidsListFromThreatList(GuidVector& guids, uint32 maxamount = 0);
 
@@ -673,6 +705,7 @@ class Creature : public Unit
         void UpdateSpell(int32 index, int32 newSpellId);
         void SetSpellList(uint32 spellSet);
         void UpdateImmunitiesSet(uint32 immunitySet);
+        void ClearImmunitiesSet();
 
         bool UpdateEntry(uint32 Entry, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr, bool preserveHPAndPower = true);
         void ResetEntry(bool respawn = false);
@@ -745,9 +778,12 @@ class Creature : public Unit
         void CallForHelp(float radius);
         void CallAssistance();
         void CallAssistance(Unit* enemy);
+        std::pair<bool, GuidVector> MarkCallAssistanceOnPull(Unit* enemy);
+        void CallAssistanceOnPull(Unit* enemy, GuidVector const& receiverList);
         void SetNoCallAssistance(bool val) { m_AlreadyCallAssistance = val; }
+        bool GetNoCallAssistance() { return m_AlreadyCallAssistance; }
         bool CanAssistTo(const Unit* u, const Unit* enemy, bool checkfaction = true) const;
-        bool CanInitiateAttack() const;
+        bool CanInitiateAttack() const override;
         bool CanCallForAssistance() const override { return m_canCallForAssistance; }
         void SetCanCallForAssistance(bool state) { m_canCallForAssistance = state; }
         bool IsInGroup(Unit const* other, bool party/* = false*/, bool ignoreCharms/* = false*/) const override;
@@ -873,6 +909,8 @@ class Creature : public Unit
         void RegisterHitBySpell(uint32 spellId);
         void ResetSpellHitCounter();
 
+        uint32 GetNextUpdateTime() override;
+
         HighGuid GetParentHigh() const override { return HIGHGUID_UNIT; }
 
         void Heartbeat() override;
@@ -905,12 +943,13 @@ class Creature : public Unit
 
         void SetModelRunSpeed(float runSpeed) override { m_modelRunSpeed = runSpeed; }
 
-        bool IsCombatOnlyStealth() const { return m_combatOnlyStealth; }
-        void SetCombatOnlyStealth(bool state) { m_combatOnlyStealth = state; }
+        void SetDelayedPetSpells() { m_delayedPetSpells = true; }
+        void TriggerDelayedPetSpells();
 
     protected:
         bool CreateFromProto(uint32 dbGuid, uint32 guidlow, CreatureInfo const* cinfo, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr);
         bool InitEntry(uint32 Entry, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr);
+        void StartSpawnRelayScript(CreatureData const* data);
 
         uint32 GetCreatureConditionalSpawnEntry(uint32 guidlow, Map* map) const;
 
@@ -985,7 +1024,12 @@ class Creature : public Unit
 
         bool m_imposedCooldown;
 
+        bool m_delayedPetSpells;
+
         float m_healthMultiplier;
+        float m_damageMultiplier;
+        float m_baseAP;
+        float m_baseRAP;
 
     private:
         GridReference<Creature> m_gridRef;
@@ -993,8 +1037,6 @@ class Creature : public Unit
 
         CreatureInfo const* m_mountInfo;
         float m_modelRunSpeed;
-
-        bool m_combatOnlyStealth;
 };
 
 class ForcedDespawnDelayEvent : public BasicEvent

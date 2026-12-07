@@ -417,7 +417,7 @@ void BattleGround::Update(uint32 diff)
                 // Announce BG starting
                 if (sWorld.getConfig(CONFIG_BOOL_BATTLEGROUND_QUEUE_ANNOUNCER_START))
                 {
-                    sWorld.SendWorldText(LANG_BG_STARTED_ANNOUNCE_WORLD, GetName(), GetMinLevel(), GetMaxLevel());
+                    sWorld.SendWorldText(LANG_BG_STARTED_ANNOUNCE_WORLD, GetName(), sBattleGroundMgr.GetMinLevelForBattleGroundBracketId(GetBracketId(), GetTypeId()), sBattleGroundMgr.GetMaxLevelForBattleGroundBracketId(GetBracketId(), GetTypeId()));
                 }
             }
         }
@@ -739,13 +739,8 @@ void BattleGround::EndBattleGround(Team winner)
         uint8 battleground_bracket = GetMinLevel() / 10;
         uint8 battleground_type = (uint8)GetTypeId();
 
-        // query next id
-        auto queryResult = CharacterDatabase.Query("SELECT MAX(id) FROM pvpstats_battlegrounds");
-        if (queryResult)
-        {
-            Field* fields = queryResult->Fetch();
-            battleground_id = fields[0].GetUInt64() + 1;
-        }
+        // the id comes from a counter: reading MAX(id) here would give the same id to two battlegrounds ending before the first insert runs
+        battleground_id = sBattleGroundMgr.GeneratePvpStatsBattleGroundId();
 
         stmt.PExecute(battleground_id, bgScoresWinner, battleground_bracket, battleground_type);
     }
@@ -753,6 +748,17 @@ void BattleGround::EndBattleGround(Team winner)
     SetStatus(STATUS_WAIT_LEAVE);
     // we must set it this way, because end time is sent in packet!
     m_endTime = TIME_TO_AUTOREMOVE;
+
+    // The fights end before anything is frozen: a possession ends with its channel, and the unit it held is frozen with the others
+    for (auto& m_Player : m_players)
+    {
+        if (m_Player.second.offlineRemoveTime)
+            continue;
+
+        // needed cause else in av some creatures will kill the players at the end
+        if (Player* plr = sObjectMgr.GetPlayer(m_Player.first))
+            plr->CombatStopWithPets(true);
+    }
 
     auto& objectStore = GetBgMap()->GetObjectsStore();
     for (auto itr = objectStore.begin<Creature>(); itr != objectStore.end<Creature>(); ++itr)
@@ -783,15 +789,40 @@ void BattleGround::EndBattleGround(Team winner)
         if (plr->HasAuraType(SPELL_AURA_SPIRIT_OF_REDEMPTION))
             plr->RemoveSpellsCausingAura(SPELL_AURA_MOD_SHAPESHIFT);
 
+        // a player killed in the update that ends the battleground becomes a corpse here, as at its next update
+        if (plr->GetDeathState() == JUST_DIED)
+            plr->KillPlayer();
+
+        BlockMovement(plr);
+
+        // The client stops its player without telling the other clients: a living player or a ghost is stopped for everyone,
+        // while a corpse stays where it lies. Every player is stunned like the creatures, before a corpse or a ghost is raised.
+        const bool isCorpse = !plr->IsAlive() && !plr->HasAuraType(SPELL_AURA_GHOST);
+        if (isCorpse)
+        {
+            // the death has already rooted the corpse: it only takes the stun
+            plr->addUnitState(UNIT_STAT_STUNNED);
+            plr->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_STUNNED);
+        }
+        else
+        {
+            plr->StopMoving(true);
+            if (plr->SetStunned(true))
+            {
+                // the new stun turns the player to its target, or keeps it facing its way
+                Unit* target = plr->GetMap()->GetUnit(plr->GetSelectionGuid());
+                plr->SetFacingTo(target && target != plr ? plr->GetAngle(target) : plr->GetOrientation());
+                plr->SetStandState(UNIT_STAND_STATE_STAND);
+            }
+        }
+
         if (!plr->IsAlive())
         {
             plr->ResurrectPlayer(1.0f);
             plr->SpawnCorpseBones();
-        }
-        else
-        {
-            // needed cause else in av some creatures will kill the players at the end
-            plr->CombatStop();
+            // a raised corpse stays stunned, a raised ghost is unrooted and leaves the stun
+            if (!isCorpse)
+                plr->SetStunned(false);
         }
 
         // this line is obsolete - team is set ALWAYS
@@ -828,10 +859,6 @@ void BattleGround::EndBattleGround(Team winner)
         }
         else
             RewardMark(plr, ITEM_LOSER_COUNT);
-
-        plr->CombatStopWithPets(true);
-
-        BlockMovement(plr);
 
         sBattleGroundMgr.BuildPvpLogDataPacket(data, this);
         plr->GetSession()->SendPacket(data);
@@ -1194,7 +1221,8 @@ void BattleGround::StartBattleGround()
 {
     SetStartTime(0);
 
-    // expects to be already added in free queue
+    // already added to the free slot queue by the queue that created it
+    m_hasBgFreeSlotQueue = true;
 
     // add bg to update list
     // This must be done here, because we need to have already invited some players when first BG::Update() method is executed

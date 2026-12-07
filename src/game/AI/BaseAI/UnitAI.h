@@ -41,6 +41,7 @@ struct CreatureSpellListTargeting;
 struct CreatureSpellList;
 
 #define TIME_INTERVAL_LOOK   5000
+#define TIME_INTERVAL_STEALTH_ALERT 15000
 #define VISIBILITY_RANGE    10000
 #define DISTANCING_CONSTANT 1.f
 
@@ -149,8 +150,17 @@ class UnitAI : public CombatActions
         /**
          * Called for reaction at stopping attack at no attackers or targets
          * This is called usually in Unit::SelectHostileTarget, if no more target exists
+         * Does nothing while IsReturningHome: the evade is already done
          */
         virtual void EnterEvadeMode();
+
+        /**
+         * True while the unit is out of combat and its current movement is the return home of its own evade
+         * A return home started by a script does not count (MoveTargetedHome without evade)
+         * Not the same as CombatManager::IsEvadingHome: a master that starts its return sets EVADE_HOME on its pets
+         * and guardians before it tells them to evade
+         */
+        bool IsReturningHome() const;
 
         /**
          * Called at reaching home after MoveTargetedHome
@@ -427,6 +437,7 @@ class UnitAI : public CombatActions
         void CheckForHelp(Unit* /*who*/, Unit* /*me*/, float /*dist*/);
         void DetectOrAttack(Unit* who);
         bool CanTriggerStealthAlert(Unit* who, float attackRadius) const;
+        bool IsBeyondStealthDetection(Unit* who) const;
 
         virtual void HandleMovementOnAttackStart(Unit* victim, bool targetChange) const;
 
@@ -442,8 +453,8 @@ class UnitAI : public CombatActions
         CreatureList DoFindFriendlyEligibleDispel(uint32 spellId, bool self = true) const;
         CreatureList DoFindFriendlyEligibleDispel(SpellEntry const* spellInfo, bool self = true) const;
         CreatureList DoFindFriendlyEligibleDispel(float range, uint32 dispelMask = 0, uint32 mechanicMask = 0, bool self = true) const;
-        CreatureList DoFindFriendlyMissingBuff(float range, uint32 spellId, bool inCombat, bool self = true) const;
-        CreatureList DoFindFriendlyMissingBuff(SpellEntry const* spellInfo, bool inCombat, bool self = true) const;
+        CreatureList DoFindFriendlyMissingBuff(float range, uint32 spellId, bool inCombat, bool self = true, uint32 spawnGroupId = 0) const;
+        CreatureList DoFindFriendlyMissingBuff(SpellEntry const* spellInfo, bool inCombat, bool self = true, uint32 spawnGroupId = 0) const;
 
         // Start movement toward victim
         void DoStartMovement(Unit* victim);
@@ -584,6 +595,7 @@ class UnitAI : public CombatActions
 
         // How far a creature can detect in MoveInLineOfSight
         float m_visibilityDistance;
+        TimePoint m_lastStealthAlertTime;
 
         bool m_combatMovementStarted;
 

@@ -616,7 +616,7 @@ void DungeonResetScheduler::ResetAllRaid()
 
 //== MapPersistentStateManager functions =========================
 
-MapPersistentStateManager::MapPersistentStateManager() : lock_instLists(false), m_Scheduler(*this)
+MapPersistentStateManager::MapPersistentStateManager() : lock_instLists(false), m_Scheduler(*this), m_firstNewInstanceId(FIRST_INSTANCE_ID)
 {
 }
 
@@ -761,6 +761,17 @@ void MapPersistentStateManager::_DelHelper(DatabaseType& db, const char* fields,
     }
 }
 
+void MapPersistentStateManager::_DelInvalidInstanceReferences() const
+{
+    // clean invalid instance references in other tables
+    _DelHelper(CharacterDatabase, "character_instance.guid, instance", "character_instance", "LEFT JOIN instance ON character_instance.instance = instance.id WHERE instance.id IS NULL");
+    _DelHelper(CharacterDatabase, "group_instance.leaderGuid, instance", "group_instance", "LEFT JOIN instance ON group_instance.instance = instance.id WHERE instance.id IS NULL");
+
+    // clean unused respawn data
+    CharacterDatabase.Execute("DELETE FROM creature_respawn WHERE instance <> 0 AND instance NOT IN (SELECT id FROM instance)");
+    CharacterDatabase.Execute("DELETE FROM gameobject_respawn WHERE instance <> 0 AND instance NOT IN (SELECT id FROM instance)");
+}
+
 void MapPersistentStateManager::CleanupInstances()
 {
     BarGoLink bar(2);
@@ -777,13 +788,7 @@ void MapPersistentStateManager::CleanupInstances()
     // clean instances that do not have any players or groups bound to them
     _DelHelper(CharacterDatabase, "id, map", "instance", "LEFT JOIN character_instance ON character_instance.instance = id LEFT JOIN group_instance ON group_instance.instance = id WHERE character_instance.instance IS NULL AND group_instance.instance IS NULL");
 
-    // clean invalid instance references in other tables
-    _DelHelper(CharacterDatabase, "character_instance.guid, instance", "character_instance", "LEFT JOIN instance ON character_instance.instance = instance.id WHERE instance.id IS NULL");
-    _DelHelper(CharacterDatabase, "group_instance.leaderGuid, instance", "group_instance", "LEFT JOIN instance ON group_instance.instance = instance.id WHERE instance.id IS NULL");
-
-    // clean unused respawn data
-    CharacterDatabase.Execute("DELETE FROM creature_respawn WHERE instance <> 0 AND instance NOT IN (SELECT id FROM instance)");
-    CharacterDatabase.Execute("DELETE FROM gameobject_respawn WHERE instance <> 0 AND instance NOT IN (SELECT id FROM instance)");
+    _DelInvalidInstanceReferences();
     // execute transaction directly
     CharacterDatabase.CommitTransaction();
 
@@ -793,17 +798,23 @@ void MapPersistentStateManager::CleanupInstances()
     sLog.outString();
 }
 
-void MapPersistentStateManager::PackInstances() const
+void MapPersistentStateManager::PackInstances()
 {
-    // this routine renumbers player instance associations in such a way so they start from 1 and go up
+    // this routine renumbers player instance associations in such a way so they start from FIRST_INSTANCE_ID and go up
     // TODO: this can be done a LOT more efficiently
 
     // obtain set of all associations
     std::set<uint32> InstanceSet;
 
     // all valid ids are in the instance table
-    // any associations to ids not in this table are assumed to be
-    // cleaned already in CleanupInstances
+    // the binds and respawn times of ids not in this table are deleted first,
+    // else the instance renumbered onto one of these ids would take them
+    CharacterDatabase.BeginTransaction();
+    _DelInvalidInstanceReferences();
+    // the instances entered by an account are renumbered too; the deleted ones are dropped, as their ids go to other instances
+    CharacterDatabase.Execute("DELETE FROM account_instances_entered WHERE InstanceId NOT IN (SELECT id FROM instance)");
+    CharacterDatabase.CommitTransaction();
+
     auto queryResult = CharacterDatabase.Query("SELECT id FROM instance");
     if (queryResult)
     {
@@ -818,9 +829,13 @@ void MapPersistentStateManager::PackInstances() const
     BarGoLink bar(InstanceSet.size() + 1);
     bar.step();
 
-    uint32 InstanceNumber = 2; //Reserve instance id 1 for ebonhold GetTeam() == ALLIANCE.
-    // we do assume std::set is sorted properly on integer value
-    for (uint32 i : InstanceSet)
+    // instances are renumbered by increasing id (std::set is sorted), so the new id of an instance is never held by one
+    // not renumbered yet; the ids below FIRST_INSTANCE_ID are renumbered last, after the highest new id
+    std::vector<uint32> instanceIds(InstanceSet.lower_bound(FIRST_INSTANCE_ID), InstanceSet.end());
+    instanceIds.insert(instanceIds.end(), InstanceSet.begin(), InstanceSet.lower_bound(FIRST_INSTANCE_ID));
+
+    uint32 InstanceNumber = FIRST_INSTANCE_ID;
+    for (uint32 i : instanceIds)
     {
         if (i != InstanceNumber)
         {
@@ -832,6 +847,7 @@ void MapPersistentStateManager::PackInstances() const
             CharacterDatabase.PExecute("UPDATE character_instance SET instance = '%u' WHERE instance = '%u'", InstanceNumber, i);
             CharacterDatabase.PExecute("UPDATE instance SET id = '%u' WHERE id = '%u'", InstanceNumber, i);
             CharacterDatabase.PExecute("UPDATE group_instance SET instance = '%u' WHERE instance = '%u'", InstanceNumber, i);
+            CharacterDatabase.PExecute("UPDATE account_instances_entered SET InstanceId = '%u' WHERE InstanceId = '%u'", InstanceNumber, i);
             // execute transaction synchronously
             CharacterDatabase.CommitTransaction();
         }
@@ -840,7 +856,13 @@ void MapPersistentStateManager::PackInstances() const
         bar.step();
     }
 
-    sLog.outString(">> Instance numbers remapped, next instance id is %u", InstanceNumber);
+    // a renumbering that fails leaves its instance on its old id, which can be InstanceNumber or above
+    m_firstNewInstanceId = InstanceNumber;
+    queryResult = CharacterDatabase.Query("SELECT MAX(id) FROM instance");
+    if (queryResult)
+        m_firstNewInstanceId = std::max(m_firstNewInstanceId, queryResult->Fetch()[0].GetUInt32() + 1);
+
+    sLog.outString(">> Instance numbers remapped, next instance id is %u", m_firstNewInstanceId);
     sLog.outString();
 }
 
@@ -937,8 +959,8 @@ void MapPersistentStateManager::_ResetOrWarnAll(uint32 mapid, bool warn, uint32 
 
         // delete them from the DB, even if not loaded
         CharacterDatabase.BeginTransaction();
-        CharacterDatabase.PExecute("DELETE FROM character_instance USING character_instance LEFT JOIN instance ON character_instance.instance = id WHERE map = '%u'", mapid);
-        CharacterDatabase.PExecute("DELETE FROM group_instance USING group_instance LEFT JOIN instance ON group_instance.instance = id WHERE map = '%u'", mapid);
+        CharacterDatabase.PExecute("DELETE FROM character_instance WHERE instance IN (SELECT id FROM instance WHERE map = '%u')", mapid);
+        CharacterDatabase.PExecute("DELETE FROM group_instance WHERE instance IN (SELECT id FROM instance WHERE map = '%u')", mapid);
         CharacterDatabase.PExecute("DELETE FROM instance WHERE map = '%u'", mapid);
         CharacterDatabase.CommitTransaction();
 

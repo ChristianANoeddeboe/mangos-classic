@@ -369,14 +369,12 @@ inline bool IsAutocastable(uint32 spellId)
     return IsAutocastable(spellInfo);
 }
 
-// TODO: Unify with creature_template_spells so that we can set both attack and pet bar visibility
-// If true, only gives access to spellbar, and not states and commands
-// Works in connection with AI-CanHandleCharm
-inline bool IsPossessCharmType(uint32 spellId)
+inline bool IsSpellNeedSendOnObjectUpdate(uint32 spellId)
 {
     switch (spellId)
     {
-        case 999999: // compilation warning suppression
+        case 39123:
+            return true;
         default: return false;
     }
 }
@@ -1353,6 +1351,14 @@ inline bool IsDispelSpell(SpellEntry const* spellInfo)
     return IsSpellHaveEffect(spellInfo, SPELL_EFFECT_DISPEL);
 }
 
+inline bool IsDispelOnlySpell(SpellEntry const* spellInfo)
+{
+    for (uint32 effect : spellInfo->Effect)
+        if (effect != SPELL_EFFECT_NONE && effect != SPELL_EFFECT_DISPEL)
+            return false;
+    return IsDispelSpell(spellInfo);
+}
+
 inline bool isSpellBreakStealth(SpellEntry const* spellInfo)
 {
     return !spellInfo->HasAttribute(SPELL_ATTR_EX_ALLOW_WHILE_STEALTHED);
@@ -1382,7 +1388,7 @@ inline bool IsNeedCastSpellAtFormApply(SpellEntry const* spellInfo, ShapeshiftFo
 
     // passive spells with SPELL_ATTR_EX2_NOT_NEED_SHAPESHIFT are already active without shapeshift, do no recast!
     // Feline Swiftness Passive 2a not have 0x1 mask in Stance field in spell data as expected
-    return (((spellInfo->Stances & (1 << (form - 1)) || (spellInfo->Id == 24864 && form == FORM_CAT))) &&
+    return (((spellInfo->CanBeUsedInForm(form) || (spellInfo->Id == 24864 && form == FORM_CAT))) &&
             !spellInfo->HasAttribute(SPELL_ATTR_EX2_ALLOW_WHILE_NOT_SHAPESHIFTED));
 }
 
@@ -1452,7 +1458,7 @@ inline uint32 GetSpellMechanicMask(SpellEntry const* spellInfo, uint32 effectMas
 {
     uint32 mask = 0;
     if (spellInfo->Mechanic)
-        mask |= 1 << (spellInfo->Mechanic - 1);
+        mask |= convertEnumToFlag(spellInfo->Mechanic);
 
     for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
     {
@@ -1460,7 +1466,7 @@ inline uint32 GetSpellMechanicMask(SpellEntry const* spellInfo, uint32 effectMas
             continue;
 
         if (spellInfo->EffectMechanic[i])
-            mask |= 1 << (spellInfo->EffectMechanic[i] - 1);
+            mask |= convertEnumToFlag(spellInfo->EffectMechanic[i]);
     }
 
     return mask;
@@ -1470,10 +1476,10 @@ inline uint32 GetAllSpellMechanicMask(SpellEntry const* spellInfo)
 {
     uint32 mask = 0;
     if (spellInfo->Mechanic)
-        mask |= 1 << (spellInfo->Mechanic - 1);
+        mask |= convertEnumToFlag(spellInfo->Mechanic);
     for (unsigned int i : spellInfo->EffectMechanic)
         if (i)
-            mask |= 1 << (i - 1);
+            mask |= convertEnumToFlag(i);
     return mask;
 }
 
@@ -1510,6 +1516,9 @@ inline uint32 GetDispellMask(DispelType dispel)
     // If dispell all
     if (dispel == DISPEL_ALL)
         return DISPEL_ALL_MASK;
+    // a few spells have -1 as dispel type: no aura has it
+    if (uint32(dispel) >= 32)
+        return 0;
     return (1 << dispel);
 }
 
@@ -1759,6 +1768,9 @@ struct SpellThreatEntry
     uint16 threat;
     float multiplier;
     float ap_bonus;
+    uint32 inverseEffectMask;
+
+    bool CanCauseThreatOnMask(uint32 mask) const { return ((~inverseEffectMask) & mask) != 0; }
 };
 
 typedef std::map<uint32, uint8> SpellElixirMap;
@@ -1774,9 +1786,10 @@ enum SpellTargetType
     SPELL_TARGET_TYPE_CREATURE_GUID = 3, // obsolete - use string id instead
     SPELL_TARGET_TYPE_GAMEOBJECT_GUID = 4, // obsolete - use string id instead
     SPELL_TARGET_TYPE_STRING_ID     = 5,
+    SPELL_TARGET_TYPE_PLAYER        = 6, // any player, targetEntry 0 - unit area, cone and persistent area aura targets
 };
 
-#define MAX_SPELL_TARGET_TYPE 6
+#define MAX_SPELL_TARGET_TYPE 7
 
 // pre-defined targeting for spells
 struct SpellTargetEntry

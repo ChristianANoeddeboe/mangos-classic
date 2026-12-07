@@ -20,6 +20,7 @@
 #define MANGOS_SHAREDDEFINES_H
 
 #include "Platform/Define.h"
+#include "Globals/FlagConvertibleEnum.h"
 
 enum Gender
 {
@@ -44,22 +45,28 @@ enum Races
     RACE_GOBLIN             = 9,
 };
 
+
 // max+1 for player race
 #define MAX_RACES         9
 
-#define RACEMASK_ALL_PLAYABLE \
-    ((1<<(RACE_HUMAN-1))    |(1<<(RACE_ORC-1))      |(1<<(RACE_DWARF-1))   | \
-    (1<<(RACE_NIGHTELF-1))  |(1<<(RACE_UNDEAD-1))   |(1<<(RACE_TAUREN-1))  | \
-    (1<<(RACE_GNOME-1))     |(1<<(RACE_TROLL-1)))
+constexpr uint32 const RACEMASK_ALL_PLAYABLE = convertEnumToFlag
+(
+    RACE_HUMAN,    RACE_ORC,    RACE_DWARF,
+    RACE_NIGHTELF, RACE_UNDEAD, RACE_TAUREN,
+    RACE_GNOME,    RACE_TROLL
+);
 
 // for most cases batter use ChrRace data for team check as more safe, but when need full mask of team can be use this defines.
-#define RACEMASK_ALLIANCE \
-    ((1<<(RACE_HUMAN-1))    |(1<<(RACE_DWARF-1))    |(1<<(RACE_NIGHTELF-1))| \
-    (1<<(RACE_GNOME-1)))
-
-#define RACEMASK_HORDE \
-    ((1<<(RACE_ORC-1))      |(1<<(RACE_UNDEAD-1))   |(1<<(RACE_TAUREN-1))  | \
-    (1<<(RACE_TROLL-1)))
+constexpr uint32 const RACEMASK_ALLIANCE = convertEnumToFlag
+(
+    RACE_HUMAN, RACE_DWARF, RACE_NIGHTELF,
+    RACE_GNOME
+);
+constexpr uint32 const RACEMASK_HORDE = convertEnumToFlag
+(
+    RACE_ORC,   RACE_UNDEAD, RACE_TAUREN,
+    RACE_TROLL
+);
 
 // Class value is index in ChrClasses.dbc
 enum Classes
@@ -81,21 +88,24 @@ enum Classes
 // max+1 for player class
 #define MAX_CLASSES       12
 
-#define CLASSMASK_ALL_PLAYABLE \
-    ((1<<(CLASS_WARRIOR-1))|(1<<(CLASS_PALADIN-1))|(1<<(CLASS_HUNTER-1))| \
-    (1<<(CLASS_ROGUE-1))  |(1<<(CLASS_PRIEST-1)) |(1<<(CLASS_SHAMAN-1))| \
-    (1<<(CLASS_MAGE-1))   |(1<<(CLASS_WARLOCK-1))|(1<<(CLASS_DRUID-1))   )
+constexpr uint32 const CLASSMASK_ALL_PLAYABLE = convertEnumToFlag
+(
+    CLASS_WARRIOR, CLASS_PALADIN, CLASS_HUNTER,
+    CLASS_ROGUE,   CLASS_PRIEST,  CLASS_SHAMAN,
+    CLASS_MAGE,    CLASS_WARLOCK, CLASS_DRUID
+);
 
-#define CLASSMASK_ALL_CREATURES ((1<<(CLASS_WARRIOR-1)) | (1<<(CLASS_PALADIN-1)) | (1<<(CLASS_MAGE-1)) )
+constexpr uint32 const CLASSMASK_ALL_CREATURES = convertEnumToFlag(CLASS_WARRIOR, CLASS_PALADIN, CLASS_MAGE);
+
 #define MAX_CREATURE_CLASS 3
 
 // array index could be used to store class data only Warrior, Paladin and Mage are indexed for creature
 //                                                  W  P                 M
 static const uint8 classToIndex[MAX_CLASSES] = { 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0 };
 
-#define CLASSMASK_WAND_USERS ((1<<(CLASS_PRIEST-1))|(1<<(CLASS_MAGE-1))|(1<<(CLASS_WARLOCK-1)))
+constexpr uint32 const CLASSMASK_WAND_USERS = convertEnumToFlag(CLASS_PRIEST, CLASS_MAGE, CLASS_WARLOCK);
 
-#define CLASSMASK_RELIC_USERS ((1<<(CLASS_PALADIN-1))|(1<<(CLASS_SHAMAN-1))|(1<<(CLASS_DRUID-1)))
+constexpr uint32 const CLASSMASK_RELIC_USERS = convertEnumToFlag(CLASS_PALADIN, CLASS_SHAMAN, CLASS_DRUID);
 
 #define PLAYER_MAX_BATTLEGROUND_QUEUES 3
 
@@ -386,18 +396,45 @@ enum Mechanics
 #define FIRST_MECHANIC          1
 #define MAX_MECHANIC            31
 
-#define IMMUNE_TO_ROOT_AND_SNARE_MASK ( \
-    (1<<(MECHANIC_ROOT-1))|(1<<(MECHANIC_SNARE-1)))
+// Used for spell 42292 Immune Movement Impairment and Loss of Control (0x49967da6)
+constexpr uint32 const IMMUNE_TO_MOVEMENT_IMPAIRMENT_AND_LOSS_CONTROL_MASK = convertEnumToFlag
+(
+    MECHANIC_CHARM,    MECHANIC_DISORIENTED, MECHANIC_FEAR,
+    MECHANIC_ROOT,     MECHANIC_PACIFY,      MECHANIC_SLEEP,
+    MECHANIC_SNARE,    MECHANIC_STUN,        MECHANIC_FREEZE,
+    MECHANIC_KNOCKOUT, MECHANIC_POLYMORPH,   MECHANIC_BANISH,
+    MECHANIC_SHACKLE,  MECHANIC_TURN,        MECHANIC_HORROR,
+    MECHANIC_DAZE,     MECHANIC_SAPPED
+);
 
-#define IMMUNE_TO_ROOT_AND_STUN_MASK ( \
-    (1<<(MECHANIC_ROOT-1))|(1<<(MECHANIC_STUN-1)))
+// Used for spell 40081 Free Friend (? verify the list!!)
+constexpr uint32 const IMMUNE_TO_INCAPACITATE_MASK = convertEnumToFlag
+(
+    MECHANIC_CHARM,    MECHANIC_DISORIENTED, MECHANIC_FEAR,
+    MECHANIC_ROOT,     MECHANIC_PACIFY,      MECHANIC_SLEEP,
+    MECHANIC_SNARE,    MECHANIC_STUN,        MECHANIC_FREEZE,
+    MECHANIC_KNOCKOUT, MECHANIC_POLYMORPH,   MECHANIC_BANISH,
+    MECHANIC_HORROR
+);
+
+constexpr uint32 const IMMUNE_TO_ROOT_AND_SNARE_MASK = convertEnumToFlag
+(
+    MECHANIC_ROOT, MECHANIC_SNARE
+);
+
+constexpr uint32 const IMMUNE_TO_ROOT_AND_STUN_MASK = convertEnumToFlag
+(
+    MECHANIC_ROOT, MECHANIC_STUN
+);
 
 // Daze and all croud control spells except polymorph are not removed
-#define MECHANIC_NOT_REMOVED_BY_SHAPESHIFT ( \
-    (1<<(MECHANIC_CHARM -1))|(1<<(MECHANIC_DISORIENTED-1))|(1<<(MECHANIC_FEAR  -1))| \
-    (1<<(MECHANIC_PACIFY-1))|(1<<(MECHANIC_STUN       -1))|(1<<(MECHANIC_FREEZE-1))| \
-    (1<<(MECHANIC_BANISH-1))|(1<<(MECHANIC_SHACKLE    -1))|(1<<(MECHANIC_HORROR-1))| \
-    (1<<(MECHANIC_TURN  -1))|(1<<(MECHANIC_DAZE       -1))|(1<<(MECHANIC_SAPPED-1)))
+constexpr uint32 const MECHANIC_NOT_REMOVED_BY_SHAPESHIFT = convertEnumToFlag
+(
+    MECHANIC_CHARM,  MECHANIC_DISORIENTED, MECHANIC_FEAR,
+    MECHANIC_PACIFY, MECHANIC_STUN,        MECHANIC_FREEZE,
+    MECHANIC_BANISH, MECHANIC_SHACKLE,     MECHANIC_HORROR,
+    MECHANIC_TURN,   MECHANIC_DAZE,        MECHANIC_SAPPED
+);
 
 // Spell dispell type
 enum DispelType
@@ -416,6 +453,7 @@ enum DispelType
 };
 
 #define DISPEL_ALL_MASK ( (1<<DISPEL_MAGIC) | (1<<DISPEL_CURSE) | (1<<DISPEL_DISEASE) | (1<<DISPEL_POISON) )
+
 
 // To all Immune system,if target has immunes,
 // some spell that related to ImmuneToDispel or ImmuneToSchool or ImmuneToDamage type can't cast to it,
@@ -1151,8 +1189,8 @@ enum CreatureType
     CREATURE_TYPE_TOTEM            = 11,
 };
 
-uint32 const CREATURE_TYPEMASK_HUMANOID_OR_UNDEAD = (1 << (CREATURE_TYPE_HUMANOID - 1)) | (1 << (CREATURE_TYPE_UNDEAD - 1));
-uint32 const CREATURE_TYPEMASK_MECHANICAL_OR_ELEMENTAL = (1 << (CREATURE_TYPE_MECHANICAL - 1)) | (1 << (CREATURE_TYPE_ELEMENTAL - 1));
+constexpr uint32 const CREATURE_TYPEMASK_HUMANOID_OR_UNDEAD = convertEnumToFlag(CREATURE_TYPE_HUMANOID, CREATURE_TYPE_UNDEAD);
+constexpr uint32 const CREATURE_TYPEMASK_MECHANICAL_OR_ELEMENTAL = convertEnumToFlag(CREATURE_TYPE_MECHANICAL, CREATURE_TYPE_ELEMENTAL);
 
 // CreatureFamily.dbc
 enum CreatureFamily
@@ -1669,30 +1707,6 @@ enum InstanceResetMethod
     INSTANCE_RESET_RESPAWN_DELAY                            // called from reset scheduler for request reset at map unload when map loaded at reset attempt for normal dungeon
 };
 
-// byte flags  value (UNIT_FIELD_BYTES_1,2) (SpellShapeshiftForm.dbc, checked for 1.12.1)
-enum ShapeshiftForm
-{
-    FORM_NONE               = 0x00,
-    FORM_CAT                = 0x01,
-    FORM_TREE               = 0x02,
-    FORM_TRAVEL             = 0x03,
-    FORM_AQUA               = 0x04,
-    FORM_BEAR               = 0x05,
-    FORM_AMBIENT            = 0x06,
-    FORM_GHOUL              = 0x07,
-    FORM_DIREBEAR           = 0x08,
-    FORM_CREATUREBEAR       = 0x0E,
-    FORM_CREATURECAT        = 0x0F,
-    FORM_GHOSTWOLF          = 0x10,
-    FORM_BATTLESTANCE       = 0x11,
-    FORM_DEFENSIVESTANCE    = 0x12,
-    FORM_BERSERKERSTANCE    = 0x13,
-    FORM_SHADOW             = 0x1C,
-    FORM_STEALTH            = 0x1E,
-    FORM_MOONKIN            = 0x1F,
-    FORM_SPIRITOFREDEMPTION = 0x20
-};
-
 enum ShapeshiftFlags
 {
     SHAPESHIFT_FLAG_STANCE                          = 0x00000001,   // Form allows various player activities, which normally cause "You can't X while shapeshifted." errors (npc/go interaction, item use, etc)
@@ -1927,7 +1941,6 @@ enum TradeStatus
     TRADE_STATUS_TARGET_LOGOUT  = 20,
     TRADE_STATUS_TRIAL_ACCOUNT  = 21,                       // Trial accounts can not perform that action
     TRADE_STATUS_WRONG_REALM    = 22,                       // You can only trade conjured items... (cross realm BG related).
-    TRADE_STATUS_NOT_ON_TAPLIST = 23                        // Related to trading soulbound loot items
 };
 
 enum EncounterCreditType

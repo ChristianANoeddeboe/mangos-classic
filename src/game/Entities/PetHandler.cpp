@@ -56,7 +56,15 @@ bool CheckPathToTarget(Unit* pet, Unit* target)
 
 void SendNoPathToOwner(Unit* pet)
 {
-    pet->SendPetActionFeedback(FEEDBACK_CANT_ATT_TARGET); // in wotlk need to end actual error
+    pet->SendPetActionFeedback(FEEDBACK_NO_PATH);
+}
+
+static bool IsSpellAimedAtEnemy(SpellEntry const* spellInfo)
+{
+    for (uint32 target : spellInfo->EffectImplicitTargetA)
+        if (IsUnitTargetTarget(target) && IsHostileTarget(target))
+            return true;
+    return false;
 }
 
 void WorldSession::HandlePetAction(WorldPacket& recv_data)
@@ -111,7 +119,7 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
         {
             pet = static_cast<Pet*>(petUnit);
 
-            if (pet->GetModeFlags() & PET_MODE_DISABLE_ACTIONS)
+            if (pet->HasActionsDisabled())
                 return;
         }
     }
@@ -135,6 +143,9 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
                     break;
                 case COMMAND_ATTACK:
                 {
+                    if (petUnit->AI()->GetCombatScriptStatus())
+                        break;
+
                     Unit* targetUnit = targetGuid ? _player->GetMap()->GetUnit(targetGuid) : nullptr;
 
                     if (!targetUnit)
@@ -172,7 +183,9 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
             {
                 case COMMAND_STAY:                          // flat=1792  // STAY
                 {
-                    petUnit->AttackStop(true, true);
+                    if (!petUnit->AI()->GetCombatScriptStatus())
+                        petUnit->AttackStop(true, true);
+
                     charmInfo->SetCommandState(COMMAND_STAY);
                     break;
                 }
@@ -181,12 +194,17 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
                     if (!petUnit->hasUnitState(UNIT_STAT_POSSESSED))
                         charmInfo->SetIsRetreating(true);
 
-                    petUnit->AttackStop(true, true);
+                    if (!petUnit->AI()->GetCombatScriptStatus())
+                        petUnit->AttackStop(true, true);
+
                     charmInfo->SetCommandState(COMMAND_FOLLOW);
                     break;
                 }
                 case COMMAND_ATTACK:                        // spellid=1792  // ATTACK
                 {
+                    if (petUnit->AI()->GetCombatScriptStatus())
+                        break;
+
                     charmInfo->SetIsRetreating();
                     charmInfo->SetSpellOpener();
 
@@ -276,8 +294,11 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
             {
                 case REACT_PASSIVE:                         // passive
                 {
-                    petUnit->AttackStop(true, true);
-                    charmInfo->SetSpellOpener();
+                    if (!petUnit->AI()->GetCombatScriptStatus())
+                    {
+                        petUnit->AttackStop(true, true);
+                        charmInfo->SetSpellOpener();
+                    }
                 }
                 case REACT_DEFENSIVE:                       // recovery
                 case REACT_AGGRESSIVE:                      // activete
@@ -291,6 +312,9 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
         case ACT_PASSIVE:                                   // 0x01
         case ACT_ENABLED:                                   // 0xC1    spell
         {
+            if (petUnit->AI()->GetCombatScriptStatus())
+                break;
+
             charmInfo->SetIsRetreating();
             charmInfo->SetSpellOpener();
 
@@ -313,9 +337,7 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
 
             for (unsigned int i : spellInfo->EffectImplicitTargetA)
             {
-                if (i == TARGET_ENUM_UNITS_ENEMY_AOE_AT_SRC_LOC
-                        || i == TARGET_ENUM_UNITS_ENEMY_AOE_AT_DEST_LOC
-                        || i == TARGET_ENUM_UNITS_ENEMY_AOE_AT_DYNOBJ_LOC)
+                if (i == TARGET_ENUM_UNITS_ENEMY_AOE_AT_SRC_LOC || i == TARGET_ENUM_UNITS_ENEMY_AOE_AT_DEST_LOC || i == TARGET_ENUM_UNITS_ENEMY_AOE_AT_DYNOBJ_LOC)
                     return;
             }
 
@@ -325,21 +347,25 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
             if (!petUnit->hasUnitState(UNIT_STAT_POSSESSED))
                 flags |= TRIGGERED_PET_CAST;
 
-            Spell* spell = new Spell(petUnit, spellInfo, flags);
-
-            SpellCastResult result = spell->CheckPetCast(unit_target);
-
-            const SpellRangeEntry* sRange = sSpellRangeStore.LookupEntry(spellInfo->rangeIndex);
-
             if (!IsSpellRequireTarget(spellInfo))
                 unit_target = nullptr;
-
-            if (unit_target && !(petUnit->IsWithinDistInMap(unit_target, sRange->maxRange) && petUnit->IsWithinLOSInMap(unit_target, true))
-                    && petUnit->CanAttackNow(unit_target))
+            else if (!unit_target && IsSpellAimedAtEnemy(spellInfo))
             {
-                charmInfo->SetSpellOpener(spellid, sRange->minRange, sRange->maxRange);
-                spell->finish(false);
-                delete spell;
+                petUnit->SendPetActionFeedback(FEEDBACK_NOTHING_TO_ATT);
+                return;
+            }
+
+            Spell* spell = new Spell(petUnit, spellInfo, flags);
+            bool goToTarget = false;
+            if (unit_target && petUnit->CanAttackNow(unit_target))
+            {
+                SpellCastResult result = charmInfo->CheckOrderedSpell(spell, unit_target);
+                goToTarget = result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT;
+            }
+
+            if (goToTarget)
+            {
+                charmInfo->SetSpellOpener(spell);
 
                 petUnit->AttackStop();
 
@@ -364,22 +390,17 @@ void WorldSession::HandlePetAction(WorldPacket& recv_data)
                 return;
             }
 
+            SpellCastTargets targets;
+            targets.setUnitTarget(unit_target);
+            SpellCastResult result = spell->SpellStart(&targets);
+            charmInfo->SetSpellOpener();
             if (result == SPELL_CAST_OK)
             {
-                SpellCastTargets targets;
-                targets.setUnitTarget(unit_target);
-
-                charmInfo->SetSpellOpener();
-                spell->SpellStart(&targets);
-            }
-            else
-            {
-                if (creature && creature->IsSpellReady(*spellInfo))
-                    GetPlayer()->SendClearCooldown(spellid, petUnit);
-
-                charmInfo->SetSpellOpener();
-                spell->finish(false);
-                delete spell;
+                //10% chance to play special pet attack talk, else growl
+                //actually this only seems to happen on special spells, fire shield for imp, torment for voidwalker, but it's stupid to check every spell
+                if (petUnit->GetTypeId() == TYPEID_UNIT)
+                    if (static_cast<Creature*>(petUnit)->IsPet() && (static_cast<Pet*>(petUnit)->getPetType() == SUMMON_PET) && (petUnit != unit_target) && (urand(0, 100) < 10))
+                        petUnit->SendPetTalk((uint32)PET_TALK_SPECIAL_SPELL);
             }
             break;
         }
@@ -480,7 +501,7 @@ void WorldSession::HandlePetSetAction(WorldPacket& recv_data)
     Pet* pet = (petCreature && petCreature->IsPet()) ? static_cast<Pet*>(petUnit) : nullptr;
 
     // pet can have action bar disabled
-    if (pet && (pet->GetModeFlags() & PET_MODE_DISABLE_ACTIONS))
+    if (pet && pet->HasActionsDisabled())
         return;
 
     CharmInfo* charmInfo = petUnit->GetCharmInfo();
@@ -682,7 +703,7 @@ void WorldSession::HandlePetUnlearnOpcode(WorldPacket& recvPacket)
 
     if (_player->GetMoney() < cost)
     {
-        _player->SendBuyError(BUY_ERR_NOT_ENOUGHT_MONEY, 0, 0, 0);
+        _player->SendBuyError(BuyResult::NOT_ENOUGHT_MONEY, nullptr, 0);
         return;
     }
 

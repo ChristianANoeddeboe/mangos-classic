@@ -54,7 +54,7 @@ Pet::Pet(PetType type) :
     m_removed(false), m_happinessTimer(7500), m_loyaltyTimer(12000), m_petType(type), m_duration(0),
     m_loyaltyPoints(0), m_bonusdamage(0), m_loading(false),
     m_xpRequiredForNextLoyaltyLevel(0),
-    m_petModeFlags(PET_MODE_DEFAULT), m_originalCharminfo(nullptr)
+    m_petModeFlags(PET_MODE_DEFAULT), m_originalCharminfo(nullptr), m_scaleWithCls(false)
 {
     m_name = "Pet";
 
@@ -80,7 +80,12 @@ void Pet::RemoveFromWorld()
 {
     ///- Remove the pet from the accessor
     if (IsInWorld())
+    {
+        if (!m_removed && !IsPlayerControlled())
+            Unsummon(PET_SAVE_NOT_IN_SLOT, nullptr, false);
+
         GetMap()->GetObjectsStore().erase<Pet>(GetObjectGuid(), (Pet*)nullptr);
+    }
 
     ///- Don't call the function for Creature, normal mobs + totems go in a different storage
     Unit::RemoveFromWorld();
@@ -241,7 +246,7 @@ bool Pet::LoadPetFromDB(Player* owner, Position const& spawnPos, uint32 petentry
 
     CreatureCreatePos pos(owner->GetMap(), spawnPos.x, spawnPos.y, spawnPos.z, spawnPos.o);
 
-    uint32 guid = pos.GetMap()->GenerateLocalLowGuid(HIGHGUID_PET);
+    uint32 guid = pos.GetMap()->GenerateLocalLowGuid(HIGHGUID_PET, pet_number);
     if (!Create(guid, pos, creatureInfo, pet_number))
     {
         return false;
@@ -697,15 +702,21 @@ void Pet::Update(const uint32 diff)
 
 void Pet::RegenerateAll(uint32 diff)
 {
-    // regenerate focus for hunter pets
-    m_regenTimer += diff;
-    if (m_regenTimer >= 4000)
+    // a pet that no player controls regenerates as any other creature
+    if (!IsPlayerControlled())
+        Creature::RegenerateAll(diff);
+    else
     {
-        if (!IsInCombat())
-            RegenerateHealth();
+        // regenerate focus for hunter pets
+        m_regenTimer += diff;
+        if (m_regenTimer >= 4000)
+        {
+            if (!IsInCombat())
+                RegenerateHealth();
 
-        RegeneratePower(4.f);
-        m_regenTimer -= 4000;
+            RegeneratePower(4.f);
+            m_regenTimer -= 4000;
+        }
     }
 
     if (getPetType() != HUNTER_PET)
@@ -826,13 +837,20 @@ void Pet::ModifyLoyalty(int32 addvalue)
     }
     // level up
     else if (m_loyaltyPoints > int32(GetMaxLoyaltyPoints(loyaltylevel)) && m_xpRequiredForNextLoyaltyLevel <= 0)
-    {
-        ++loyaltylevel;
-        SetLoyaltyLevel(LoyaltyLevel(loyaltylevel));
-        m_loyaltyPoints = GetStartLoyaltyPoints(loyaltylevel);
-        SetTP(m_TrainingPoints + GetLevel());
-        SetRequiredXpForNextLoyaltyLevel();
-    }
+        IncreaseLoyaltyLevel();
+}
+
+void Pet::IncreaseLoyaltyLevel()
+{
+    uint32 loyaltylevel = GetLoyaltyLevel();
+    if (loyaltylevel >= BEST_FRIEND)
+        return;
+
+    ++loyaltylevel;
+    SetLoyaltyLevel(LoyaltyLevel(loyaltylevel));
+    m_loyaltyPoints = GetStartLoyaltyPoints(loyaltylevel);
+    SetTP(m_TrainingPoints + GetLevel());
+    SetRequiredXpForNextLoyaltyLevel();
 }
 
 void Pet::TickLoyaltyChange()
@@ -989,9 +1007,11 @@ int32 Pet::GetDispTP() const
         return -(m_TrainingPoints + 1);
 }
 
-void Pet::Unsummon(PetSaveMode mode, Unit* owner /*= nullptr*/)
+void Pet::Unsummon(PetSaveMode mode, Unit* owner /*= nullptr*/, bool removeList /*= true*/)
 {
     MANGOS_ASSERT(!m_removed);
+
+    m_removed = true;
 
     if (!owner)
         owner = GetOwner();
@@ -1080,8 +1100,8 @@ void Pet::Unsummon(PetSaveMode mode, Unit* owner /*= nullptr*/)
             SavePetToDB(mode, p_owner);
     }
 
-    AddObjectToRemoveList();
-    m_removed = true;
+    if (removeList)
+        AddObjectToRemoveList();
 }
 
 void Pet::GivePetXP(uint32 xp)
@@ -1150,10 +1170,9 @@ bool Pet::CreateBaseAtCreature(Creature* creature)
 
     CreatureCreatePos pos(creature, creature->GetOrientation());
 
-    uint32 guid = creature->GetMap()->GenerateLocalLowGuid(HIGHGUID_PET);
-
     BASIC_LOG("Create pet");
     uint32 pet_number = sObjectMgr.GeneratePetNumber();
+    uint32 guid = creature->GetMap()->GenerateLocalLowGuid(HIGHGUID_PET, pet_number);
     if (!Create(guid, pos, creature->GetCreatureInfo(), pet_number))
         return false;
 
@@ -1351,6 +1370,7 @@ void Pet::InitStatsForLevel(uint32 petlevel)
         }
         case GUARDIAN_PET:
         {
+            m_scaleWithCls = true;
             SelectLevel(petlevel);  // guardians reuse CLS function SelectLevel, so we stop here
             return;
         }
@@ -1434,8 +1454,8 @@ bool Pet::HaveInDiet(ItemPrototype const* item) const
     if (!cFamily)
         return false;
 
-    uint32 diet = cFamily->petFoodMask;
-    uint32 FoodMask = 1 << (item->FoodType - 1);
+    const uint32 diet = cFamily->petFoodMask;
+    const uint32 FoodMask = convertEnumToFlag(item->FoodType);
     return (diet & FoodMask) != 0;
 }
 
@@ -1573,17 +1593,12 @@ void Pet::_SaveSpells()
             }
             continue;
             case PETSPELL_CHANGED:
+            case PETSPELL_NEW:
             {
                 SqlStatement stmt = CharacterDatabase.CreateStatement(delSpell, "DELETE FROM pet_spell WHERE guid = ? and spell = ?");
                 stmt.PExecute(m_charmInfo->GetPetNumber(), itr->first);
 
                 stmt = CharacterDatabase.CreateStatement(insSpell, "INSERT INTO pet_spell (guid,spell,active) VALUES (?, ?, ?)");
-                stmt.PExecute(m_charmInfo->GetPetNumber(), itr->first, uint32(itr->second.active));
-            }
-            break;
-            case PETSPELL_NEW:
-            {
-                SqlStatement stmt = CharacterDatabase.CreateStatement(insSpell, "INSERT INTO pet_spell (guid,spell,active) VALUES (?, ?, ?)");
                 stmt.PExecute(m_charmInfo->GetPetNumber(), itr->first, uint32(itr->second.active));
             }
             break;
@@ -2108,6 +2123,9 @@ bool Pet::Create(uint32 guidlow, CreatureCreatePos& cPos, CreatureInfo const* ci
 {
     SetMap(cPos.GetMap());
 
+    if (!guidlow)                                           // no free map guid counter, already logged
+        return false;
+
     Object::_Create(guidlow, guidlow, pet_number, HIGHGUID_PET);
 
     m_originalEntry = cinfo->Entry;
@@ -2232,6 +2250,13 @@ void Pet::SetModeFlags(PetModeFlags mode)
 
 void Pet::RegenerateHealth()
 {
+    // a pet that no player controls heals as any other creature
+    if (!IsPlayerControlled())
+    {
+        Creature::RegenerateHealth();
+        return;
+    }
+
     if (!IsRegeneratingHealth())
         return;
 

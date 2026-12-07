@@ -64,10 +64,21 @@ struct npc_aged_dying_ancient_kodoAI : public ScriptedAI
     npc_aged_dying_ancient_kodoAI(Creature* pCreature) : ScriptedAI(pCreature) { Reset(); }
 
     uint32 m_uiDespawnTimer;
+    ObjectGuid m_playerGuid;
 
     void Reset() override
     {
         m_uiDespawnTimer = 0;
+    }
+
+    void JustRespawned() override
+    {
+        ScriptedAI::JustRespawned();
+        if (!m_playerGuid)                                  // not tamed: keeps the active state of its spawn
+            return;
+
+        m_playerGuid.Clear();                               // the respawned kodo is wild again
+        m_creature->SetActiveObjectState(false);
     }
 
     void MoveInLineOfSight(Unit* pWho) override
@@ -115,7 +126,8 @@ struct npc_aged_dying_ancient_kodoAI : public ScriptedAI
                 return;
             }
         }
-        else m_uiDespawnTimer -= diff;
+        else if (m_uiDespawnTimer)
+            m_uiDespawnTimer -= diff;
 
         if (!m_creature->SelectHostileTarget() || !m_creature->GetVictim())
             return;
@@ -129,39 +141,88 @@ UnitAI* GetAI_npc_aged_dying_ancient_kodo(Creature* pCreature)
     return new npc_aged_dying_ancient_kodoAI(pCreature);
 }
 
-bool EffectDummyCreature_npc_aged_dying_ancient_kodo(Unit* pCaster, uint32 spellId, SpellEffectIndex effIndex, Creature* pCreatureTarget, ObjectGuid /*originalCasterGuid*/)
+// a kodo keeps its guid when it becomes wild again, and another player can tame it:
+// the player buff tells which kodo was tamed, the Tamed Kodo tells which player tamed it
+static bool IsKodoTamedBy(Unit* kodo, Unit const* player)
 {
-    // always check spellid and effectindex
-    if (spellId == SPELL_KODO_KOMBO_ITEM && effIndex == EFFECT_INDEX_0)
+    if (kodo->GetEntry() != NPC_TAMED_KODO)
+        return false;
+
+    auto* kodoAI = dynamic_cast<npc_aged_dying_ancient_kodoAI*>(kodo->AI());
+    return kodoAI && kodoAI->m_playerGuid == player->GetObjectGuid();
+}
+
+// 18153 - Kodo Kombobulator
+struct KodoKombobulator : public SpellScript
+{
+    SpellCastResult OnCheckCast(Spell* spell, bool /*strict*/) const override
     {
-        // no effect if player/creature already have aura from spells
-        if (pCaster->HasAura(SPELL_KODO_KOMBO_PLAYER_BUFF) || pCreatureTarget->HasAura(SPELL_KODO_KOMBO_DESPAWN_BUFF))
-            return true;
+        Unit* target = spell->m_targets.getUnitTarget();
+        if (!target || (target->GetEntry() != NPC_AGED_KODO && target->GetEntry() != NPC_DYING_KODO && target->GetEntry() != NPC_ANCIENT_KODO))
+            return SPELL_FAILED_BAD_TARGETS;
 
-        if (pCreatureTarget->GetEntry() == NPC_AGED_KODO ||
-                pCreatureTarget->GetEntry() == NPC_DYING_KODO ||
-                pCreatureTarget->GetEntry() == NPC_ANCIENT_KODO)
+        if (spell->GetCaster()->HasAura(SPELL_KODO_KOMBO_PLAYER_BUFF) || target->HasAura(SPELL_KODO_KOMBO_DESPAWN_BUFF))
+            return SPELL_FAILED_CASTER_AURASTATE;
+
+        return SPELL_CAST_OK;
+    }
+
+    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
+    {
+        Unit* caster = spell->GetCaster();
+        Unit* target = spell->GetUnitTarget();
+
+        // the player buff only targets friendly units: the kodo casts it once it is the Tamed Kodo
+        static_cast<Creature*>(target)->UpdateEntry(NPC_TAMED_KODO);
+        target->CastSpell(caster, SPELL_KODO_KOMBO_PLAYER_BUFF, TRIGGERED_OLD_TRIGGERED);
+        target->CastSpell(nullptr, SPELL_KODO_KOMBO_DESPAWN_BUFF, TRIGGERED_NONE);
+
+        if (auto* kodoAI = dynamic_cast<npc_aged_dying_ancient_kodoAI*>(target->AI()))
         {
-            pCaster->CastSpell(pCaster, SPELL_KODO_KOMBO_PLAYER_BUFF, TRIGGERED_OLD_TRIGGERED);
-
-            pCreatureTarget->UpdateEntry(NPC_TAMED_KODO);
-            pCreatureTarget->CastSpell(pCreatureTarget, SPELL_KODO_KOMBO_DESPAWN_BUFF, TRIGGERED_NONE);
-
-            if (pCreatureTarget->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE)
-                pCreatureTarget->GetMotionMaster()->MoveIdle();
-
-            pCreatureTarget->GetMotionMaster()->MoveFollow(pCaster, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
+            kodoAI->m_playerGuid = caster->GetObjectGuid();
+            // an active creature is updated with no player near: the Tamed Kodo follows its player at any distance
+            target->SetActiveObjectState(true);
         }
 
-        // always return true when we are handling this spell and effect
-        return true;
+        if (target->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE)
+            target->GetMotionMaster()->MoveIdle();
+
+        target->GetMotionMaster()->MoveFollow(caster, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE, true);
     }
-    return false;
-}
+};
+
+// 18172 - Kodo Kombobulator
+struct KodoKombobulatorPlayerBuff : public AuraScript
+{
+    void OnApply(Aura* aura, bool apply) const override
+    {
+        // the Tamed Kodo gives no credit once its player loses this aura by death or expiration
+        // the gossip removes this aura when it gives the credit, and despawns the kodo itself
+        if (apply || (aura->GetRemoveMode() != AURA_REMOVE_BY_DEATH && aura->GetRemoveMode() != AURA_REMOVE_BY_EXPIRE))
+            return;
+
+        Unit* kodo = aura->GetCaster();
+        if (kodo && IsKodoTamedBy(kodo, aura->GetTarget()))
+            static_cast<Creature*>(kodo)->ForcedDespawn();
+    }
+};
+
+// 18269 - Kodo Kombobulator
+struct KodoKombobulatorDespawn : public SpellScript
+{
+    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
+    {
+        // triggered by SPELL_KODO_KOMBO_DESPAWN_BUFF at the end of its duration
+        Unit* target = spell->GetUnitTarget();
+        if (target && target->IsCreature())
+            static_cast<Creature*>(target)->ForcedDespawn();
+    }
+};
 
 bool GossipHello_npc_aged_dying_ancient_kodo(Player* pPlayer, Creature* pCreature)
 {
-    if (pPlayer->HasAura(SPELL_KODO_KOMBO_PLAYER_BUFF) && pCreature->HasAura(SPELL_KODO_KOMBO_DESPAWN_BUFF))
+    // only the kodo tamed by this player gives the credit, while the player has the buff it cast
+    if (IsKodoTamedBy(pCreature, pPlayer) && pPlayer->GetSpellAuraHolder(SPELL_KODO_KOMBO_PLAYER_BUFF, pCreature->GetObjectGuid()) && pCreature->HasAura(SPELL_KODO_KOMBO_DESPAWN_BUFF))
     {
         // the expected quest objective
         pPlayer->TalkedToCreature(pCreature->GetEntry(), pCreature->GetObjectGuid());
@@ -676,7 +737,6 @@ void AddSC_desolace()
     Script* pNewScript = new Script;
     pNewScript->Name = "npc_aged_dying_ancient_kodo";
     pNewScript->GetAI = &GetAI_npc_aged_dying_ancient_kodo;
-    pNewScript->pEffectDummyNPC = &EffectDummyCreature_npc_aged_dying_ancient_kodo;
     pNewScript->pGossipHello = &GossipHello_npc_aged_dying_ancient_kodo;
     pNewScript->RegisterSelf();
 
@@ -708,4 +768,8 @@ void AddSC_desolace()
     pNewScript->Name = "npc_magrami_spectre";
     pNewScript->GetAI = &GetAI_npc_magrami_spectre;
     pNewScript->RegisterSelf();
+
+    RegisterSpellScript<KodoKombobulator>("spell_kodo_kombobulator");
+    RegisterSpellScript<KodoKombobulatorPlayerBuff>("spell_kodo_kombobulator_player_buff");
+    RegisterSpellScript<KodoKombobulatorDespawn>("spell_kodo_kombobulator_despawn");
 }

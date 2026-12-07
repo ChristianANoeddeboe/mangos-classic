@@ -45,7 +45,6 @@ enum
 
     GO_GATE_KIRTONOS        = 175570,
     GO_VIEWING_ROOM_DOOR    = 175167,                       // Must be opened in reload case
-    GO_GATE_RAS             = 177370,
     GO_GATE_MALICIA         = 177375,
     GO_GATE_THEOLEN         = 177377,
     GO_GATE_POLKELT         = 177376,
@@ -74,19 +73,14 @@ enum
     SPELL_XMAS_GANDLING     = 26199,
 };
 
-struct SpawnLocation
-{
-    float m_fX, m_fY, m_fZ, m_fO;
-};
-
-static const SpawnLocation aGandlingSpawnLocs[1] =
+static const Position aGandlingSpawnLocs[1] =
 {
     {180.771f, -5.4286f, 75.5702f, 1.29154f}
 };
 
 // Coordinates used to respawn the NPCs in the entrance room
 // (right before the Viewing Room) on Rattlegore's death
-static const SpawnLocation aEntranceRoomSpawnLocs[17] =
+static const Position aEntranceRoomSpawnLocs[17] =
 {
     {186.036f, 94.5f, 104.72f, 1.29154f},      // First corner
     {179.117f, 95.5166f, 104.81f, 1.29154f},
@@ -112,7 +106,7 @@ struct GandlingEventData
     GandlingEventData() : m_bIsActive(false) {}
     bool m_bIsActive;
     ObjectGuid m_doorGuid;
-    std::set<uint32> m_sAddGuids;
+    GuidSet m_sAddGuids;
 };
 
 struct BoxVolume

@@ -32,7 +32,6 @@
 class Creature;
 class Unit;
 class WorldPacket;
-class InstanceData;
 class Group;
 class BattleGround;
 class Map;
@@ -83,12 +82,14 @@ class GridMap
 
         // For fast check
         bool m_fullyLoaded;
+        bool m_hasTerrain;
 
         bool loadAreaData(FILE* in, uint32 offset, uint32 size);
         bool loadHeightData(FILE* in, uint32 offset, uint32 size);
         bool loadGridMapLiquidData(FILE* in, uint32 offset, uint32 size);
         bool loadHolesData(FILE* in, uint32 offset, uint32 size);
         bool isHole(int row, int col) const;
+        bool isHoleEverywhere() const;
 
         // Get height functions and pointers
         typedef float(GridMap::*pGetHeightPtr)(float x, float y) const;
@@ -107,6 +108,8 @@ class GridMap
         void unloadData();
         bool IsFullyLoaded() const { return m_fullyLoaded; }
         void SetFullyLoaded() { m_fullyLoaded = true; }
+        // false without .map file, or when holes remove the whole terrain of the grid
+        bool HasTerrain() const { return m_hasTerrain; }
 
         static bool ExistMap(uint32 mapid, int gx, int gy);
         static bool ExistVMap(uint32 mapid, int gx, int gy);
@@ -156,12 +159,12 @@ class TerrainInfo : public Referencable<std::atomic_long>
 
         GridMapLiquidStatus getLiquidStatus(float x, float y, float z, uint8 ReqLiquidType, GridMapLiquidData* data = nullptr, float collisionHeight = 2.03128f) const;
 
-        uint16 GetAreaFlag(float x, float y, float z, bool* isOutdoors = nullptr) const;
+        uint16 GetAreaFlag(float x, float y, float z, bool* isOutdoors = nullptr, int32* wmoGroupId = nullptr) const;
         uint8 GetTerrainType(float x, float y) const;
 
         uint32 GetAreaId(float x, float y, float z) const;
         uint32 GetZoneId(float x, float y, float z) const;
-        void GetZoneAndAreaId(uint32& zoneid, uint32& areaid, float x, float y, float z) const;
+        void GetZoneAndAreaId(uint32& zoneid, uint32& areaid, float x, float y, float z, int32* wmoGroupId = nullptr) const;
 
         bool GetAreaInfo(float x, float y, float z, uint32& flags, int32& adtId, int32& rootId, int32& groupId) const;
         AreaNameInfo GetAreaName(float x, float y, float z, uint32 langIndex) const;
@@ -175,6 +178,8 @@ class TerrainInfo : public Referencable<std::atomic_long>
         void CleanUpGrids(const uint32 diff);
 
         bool CanCheckLiquidLevel(float x, float y) const;
+        // the grid is loaded and its ground is not only made of models (vmaps, gameobjects); never loads a grid
+        bool HasLoadedTerrain(float x, float y) const;
 
     protected:
         friend class Map;

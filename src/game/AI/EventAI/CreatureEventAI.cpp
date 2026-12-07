@@ -117,9 +117,7 @@ void CreatureEventAI::InitAI()
             ++events_count;
         }
         // EventMap had events but they were not added because they must be for instance
-        if (events_count == 0)
-            sLog.outErrorEventAI("Creature %u has events but no events added to list because of instance flags (spawned in map %u).", m_creature->GetEntry(), m_creature->GetMapId());
-        else
+        if (events_count != 0)
         {
             m_CreatureEventAIList.reserve(events_count);
             for (const auto& aiEvent : creatureEvent)
@@ -411,22 +409,26 @@ bool CreatureEventAI::CheckEvent(CreatureEventAIHolder& holder, Unit* actionInvo
             // 2 = Only out of combat
             CreatureList pList;
 
-            if (event.friendly_buff.inCombat == 0)
+            uint32 spawnGroupId = 0;
+            if ((event.friendly_buff.flags & 0x4) != 0)
+                spawnGroupId = m_creature->GetCreatureGroup() ? m_creature->GetCreatureGroup()->GetGroupId() : 0;
+
+            if ((event.friendly_buff.flags & 0x3) == 0)
             {
                 if (!m_creature->IsInCombat())
                     return false;
                 
-                pList = DoFindFriendlyMissingBuff((float)event.friendly_buff.radius, event.friendly_buff.spellId, false);
+                pList = DoFindFriendlyMissingBuff((float)event.friendly_buff.radius, event.friendly_buff.spellId, true, true, spawnGroupId);
             }
-            else if (event.friendly_buff.inCombat == 1)            
-                pList = DoFindFriendlyMissingBuff((float)event.friendly_buff.radius, event.friendly_buff.spellId, m_creature->IsInCombat());
-            else if (event.friendly_buff.inCombat == 2)
+            else if ((event.friendly_buff.flags & 0x1) != 0)
+                pList = DoFindFriendlyMissingBuff((float)event.friendly_buff.radius, event.friendly_buff.spellId, m_creature->IsInCombat(), spawnGroupId);
+            else if ((event.friendly_buff.flags & 0x2) != 0)
             {
                 if (m_creature->IsInCombat())
                     return false;
                                 
-                pList = DoFindFriendlyMissingBuff((float)event.friendly_buff.radius, event.friendly_buff.spellId, true);
-            }
+                pList = DoFindFriendlyMissingBuff((float)event.friendly_buff.radius, event.friendly_buff.spellId, false, true, spawnGroupId);
+            }            
 
             // List is empty
             if (pList.empty())
@@ -913,7 +915,7 @@ bool CreatureEventAI::ProcessAction(CreatureEventAI_Action const& action, uint32
             if (hasCombatMovement && action.combat_movement.melee && m_creature->IsInCombat() && m_creature->GetVictim())
                 m_creature->SendMeleeAttackStart(*m_creature->GetVictim());
             else if (action.combat_movement.melee && m_creature->IsInCombat() && m_creature->GetVictim())
-                m_creature->SendMeleeAttackStop(*m_creature->GetVictim());
+                m_creature->SendMeleeAttackStop(m_creature->GetVictim());
             break;
         }
         case ACTION_T_SET_PHASE:
@@ -1366,6 +1368,9 @@ bool CreatureEventAI::ProcessAction(CreatureEventAI_Action const& action, uint32
         case ACTION_T_SET_FOLLOW_MOVEMENT:
             SetFollowMovement(action.followMovement.state != 0);
             break;
+        case ACTION_T_RETREAT:
+            DoRetreat();
+            break;
         default:
             sLog.outError("%s::ProcessAction(): action(%u) not implemented", GetAIName().data(), static_cast<uint32>(action.type));
             return false;
@@ -1469,6 +1474,9 @@ void CreatureEventAI::JustReachedHome()
 
 void CreatureEventAI::EnterEvadeMode()
 {
+    if (IsReturningHome())
+        return;
+
     UnitAI::EnterEvadeMode();
 
     // Handle Evade events

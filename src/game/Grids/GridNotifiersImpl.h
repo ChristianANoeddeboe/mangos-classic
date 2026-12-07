@@ -34,10 +34,7 @@ template<class T>
 inline void MaNGOS::VisibleNotifier::Visit(GridRefManager<T>& m)
 {
     for (typename GridRefManager<T>::iterator iter = m.begin(); iter != m.end(); ++iter)
-    {
-        i_camera.UpdateVisibilityOf(iter->getSource(), i_data, i_visibleNow);
-        i_clientGUIDs.erase(iter->getSource()->GetObjectGuid());
-    }
+        i_camera.UpdateVisibilityOf(iter->getSource());
 }
 
 inline void MaNGOS::ObjectUpdater::Visit(CreatureMapType& m)
@@ -216,9 +213,19 @@ inline void MaNGOS::DynamicObjectUpdater::VisitHelper(Unit* target)
             if (i_spellST->CanNotHitWithSpellEffect(eff_index))
                 continue;
 
-            // only creature entries supported for this target type
+            // only unit entries supported for this target type
             if (i_spellST->type == SPELL_TARGET_TYPE_GAMEOBJECT || i_spellST->type == SPELL_TARGET_TYPE_GAMEOBJECT_GUID)
                 continue;
+
+            if (i_spellST->type == SPELL_TARGET_TYPE_PLAYER)
+            {
+                if (target->IsPlayer() && target->IsAlive())
+                {
+                    found = true;
+                    break;
+                }
+                continue;
+            }
 
             if (target->GetEntry() == i_spellST->targetEntry)
             {

@@ -27,6 +27,7 @@
 #include "Spells/SpellMgr.h"
 #include "World/World.h"
 #include "MotionGenerators/MovementGenerator.h"
+#include "MotionGenerators/HomeMovementGenerator.h"
 #include "Globals/ObjectMgr.h"
 #include <limits>
 
@@ -110,8 +111,20 @@ void UnitAI::EnterCombat(Unit*)
     }
 }
 
+bool UnitAI::IsReturningHome() const
+{
+    if (m_unit->IsInCombat() || m_unit->GetMotionMaster()->GetCurrentMovementGeneratorType() != HOME_MOTION_TYPE)
+        return false;
+
+    return static_cast<HomeMovementGenerator<Creature> const*>(m_unit->GetMotionMaster()->GetCurrent())->IsEvadeReturn();
+}
+
 void UnitAI::EnterEvadeMode()
 {
+    // evade requested again while running home: nothing left to do
+    if (IsReturningHome())
+        return;
+
     ClearCombatOnlyRoot();
     m_unit->RemoveAllAurasOnEvade();
     m_unit->CombatStopWithPets(true);
@@ -120,7 +133,7 @@ void UnitAI::EnterEvadeMode()
     if (GetReactState() != REACT_PASSIVE && m_unit->IsAlive())
     {
         if (!m_unit->IsImmobilizedState()) // if still rooted after aura removal - permarooted
-            m_unit->GetMotionMaster()->MoveTargetedHome();
+            m_unit->GetMotionMaster()->MoveTargetedHome(true, true);
         else
             m_unit->TriggerHomeEvents();
     }
@@ -261,8 +274,10 @@ CanCastResult UnitAI::DoCastSpellIfCan(Unit* target, uint32 spellId, uint32 cast
                     case SPELL_FAILED_TARGET_AURASTATE:
                     case SPELL_FAILED_TARGET_NO_WEAPONS:
                     case SPELL_FAILED_BAD_TARGETS:
+                    case SPELL_FAILED_TARGETS_DEAD:
                     case SPELL_FAILED_DONT_REPORT:
                     case SPELL_FAILED_NOT_BEHIND:
+                    case SPELL_FAILED_ALREADY_HAVE_SUMMON:
                         canCastResult = CAST_FAIL_MISCELLANEOUS;
                         break;
                     default: break;
@@ -342,14 +357,8 @@ void UnitAI::HandleMovementOnAttackStart(Unit* victim, bool targetChange) const
 
         MotionMaster* creatureMotion = m_unit->GetMotionMaster();
 
-        if (!m_unit->hasUnitState(UNIT_STAT_NO_COMBAT_MOVEMENT) && !m_unit->hasUnitState(UNIT_STAT_PROPELLED))
+        if (!m_unit->hasUnitState(UNIT_STAT_PROPELLED))
             creatureMotion->MoveChase(victim, m_attackDistance, m_attackAngle, m_moveFurther, false, true, targetChange);
-        // TODO - adapt this to only stop OOC-MMGens when MotionMaster rewrite is finished
-        else if (creatureMotion->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE || creatureMotion->GetCurrentMovementGeneratorType() == RANDOM_MOTION_TYPE)
-        {
-            creatureMotion->MoveIdle();
-            m_unit->InterruptMoving();
-        }
     }
 }
 
@@ -505,7 +514,7 @@ void UnitAI::CheckForHelp(Unit* who, Unit* me, float distance)
     if (!victim)
         return;
 
-    if (me->IsInCombat() || !me->CanCallForAssistance() || !who->CanCallForAssistance() || !me->CanCheckForHelp())
+    if (me->IsInCombat() || !me->CanCallForAssistance() || !who->CanCallForAssistance() || !me->CanCheckForHelp() || !who->CanCheckForHelp())
         return;
 
     // pulling happens once panic/retreating ends
@@ -536,6 +545,8 @@ void UnitAI::DetectOrAttack(Unit* who)
     if (!m_unit->IsWithinLOSInMap(who, true))
         return;
 
+    // a stealthed unit seen beyond its detection distance can only raise an alert
+    bool undetected = IsBeyondStealthDetection(who);
     if (!m_unit->GetVictim() && !m_unit->IsInCombat())
     {
         if (CanTriggerStealthAlert(who, attackRadius))
@@ -543,13 +554,17 @@ void UnitAI::DetectOrAttack(Unit* who)
             m_unit->SendAIReaction(AI_REACTION_ALERT);
             m_unit->SetFacingTo(m_unit->GetAngle(who));
             m_unit->GetMotionMaster()->MoveDistract(TIME_INTERVAL_LOOK);
+            m_lastStealthAlertTime = m_unit->GetMap()->GetCurrentClockTime();
+            // the next sight check decides on the attack, even when neither unit moves until then
+            m_unit->ScheduleAINotify(World::GetRelocationAINotifyDelay(), true);
             OnStealthAlert(who);
             return;
         }
 
-        AttackStart(who);
+        if (!undetected)
+            AttackStart(who);
     }
-    else if (m_unit->GetMap()->IsDungeon())
+    else if (m_unit->GetMap()->IsDungeon() && !undetected)
         m_unit->EngageInCombatWith(who);
 }
 
@@ -560,10 +575,22 @@ bool UnitAI::CanTriggerStealthAlert(Unit* who, float /*attackRadius*/) const
     if (m_unit->hasUnitState(UNIT_STAT_CAN_NOT_REACT_OR_LOST_CONTROL))
         return false;
 
+    if (m_unit->GetMap()->GetCurrentClockTime() < m_lastStealthAlertTime + std::chrono::milliseconds(TIME_INTERVAL_STEALTH_ALERT))
+        return false;
+
     if (m_unit->hasUnitState(UNIT_STAT_DISTRACTED))
         return false;
 
-    return who->HasStealthAura() && m_unit->GetDistance(who, true, DIST_CALC_NONE) > who->GetVisibilityData().GetStealthVisibilityDistance(m_unit);
+    return who->HasStealthAura();
+}
+
+bool UnitAI::IsBeyondStealthDetection(Unit* who) const
+{
+    if (!who->HasStealthAura())
+        return false;
+
+    float detectionDistance = who->GetVisibilityData().GetStealthVisibilityDistance(m_unit);
+    return m_unit->GetDistance(who, true, DIST_CALC_NONE) > detectionDistance * detectionDistance;
 }
 
 // ////////////////////////////////////////////////////////////////////////////////////////////////
@@ -592,9 +619,9 @@ class AiDelayEventAround : public BasicEvent
             if (!pInvoker)
                 return true;
 
-            for (GuidVector::const_reverse_iterator itr = m_receiverGuids.rbegin(); itr != m_receiverGuids.rend(); ++itr)
+            for (ObjectGuid guid : m_receiverGuids)
             {
-                if (Creature* pReceiver = m_owner.GetMap()->GetAnyTypeCreature(*itr))
+                if (Creature* pReceiver = m_owner.GetMap()->GetAnyTypeCreature(guid))
                 {
                     pReceiver->AI()->ReceiveAIEvent(m_eventType, &m_owner, pInvoker, m_miscValue);
                     // Special case for type 0 (call-assistance)
@@ -728,30 +755,30 @@ CreatureList UnitAI::DoFindFriendlyEligibleDispel(SpellEntry const* spellInfo, b
         if (spellInfo->Effect[i] == SPELL_EFFECT_DISPEL)
             dispelMask |= GetDispellMask(DispelType(spellInfo->EffectMiscValue[i]));
         else if (spellInfo->Effect[i] == SPELL_EFFECT_DISPEL_MECHANIC)
-            mechanicMask |= (1 << (spellInfo->EffectMiscValue[i] - 1));
+            mechanicMask |= convertEnumToFlag(spellInfo->EffectMiscValue[i]);
     }            
     float maxRange = CalculateSpellRange(spellInfo);
     return DoFindFriendlyEligibleDispel(maxRange, dispelMask, mechanicMask, self);
 }
 
-CreatureList UnitAI::DoFindFriendlyMissingBuff(float range, uint32 spellId, bool inCombat, bool self) const
+CreatureList UnitAI::DoFindFriendlyMissingBuff(float /*range*/, uint32 spellId, bool inCombat, bool self, uint32 spawnGroupId) const
 {
-    return DoFindFriendlyMissingBuff(sSpellTemplate.LookupEntry<SpellEntry>(spellId), inCombat, self);
+    return DoFindFriendlyMissingBuff(sSpellTemplate.LookupEntry<SpellEntry>(spellId), inCombat, self, spawnGroupId);
 }
 
-CreatureList UnitAI::DoFindFriendlyMissingBuff(SpellEntry const* spellInfo, bool inCombat, bool self) const
+CreatureList UnitAI::DoFindFriendlyMissingBuff(SpellEntry const* spellInfo, bool inCombat, bool self, uint32 spawnGroupId) const
 {
     CreatureList list;
     float maxRange = CalculateSpellRange(spellInfo);
     if (inCombat == false)
     {
-        MaNGOS::FriendlyMissingBuffInRangeNotInCombatCheck u_check(m_unit, maxRange, spellInfo->Id);
+        MaNGOS::FriendlyMissingBuffInRangeNotInCombatCheck u_check(m_unit, maxRange, spellInfo->Id, spawnGroupId);
         MaNGOS::CreatureListSearcher<MaNGOS::FriendlyMissingBuffInRangeNotInCombatCheck> searcher(list, u_check);
         Cell::VisitGridObjects(m_unit, searcher, maxRange);
     }
     else if (inCombat == true)
     {
-        MaNGOS::FriendlyMissingBuffInRangeInCombatCheck u_check(m_unit, maxRange, spellInfo->Id);
+        MaNGOS::FriendlyMissingBuffInRangeInCombatCheck u_check(m_unit, maxRange, spellInfo->Id, spawnGroupId);
         MaNGOS::CreatureListSearcher<MaNGOS::FriendlyMissingBuffInRangeInCombatCheck> searcher(list, u_check);
         Cell::VisitGridObjects(m_unit, searcher, maxRange);
     }
@@ -910,6 +937,7 @@ void UnitAI::ClearCombatOnlyRoot()
 {
     if (m_combatOnlyRoot)
     {
+        m_unit->clearUnitState(UNIT_STAT_AI_ROOT);
         m_unit->SetImmobilizedState(false);
         m_combatOnlyRoot = false;
     }
@@ -1151,10 +1179,13 @@ bool UnitAI::IsMainSpellPrevented(SpellEntry const* spellInfo) const
 
 bool UnitAI::IsEligibleForDistancing() const
 {
+    if (!m_mainSpellInfo)
+        return false;
+
     if (m_unit->GetPowerType() != POWER_MANA)
         return true;
 
-    return m_mainSpellInfo && m_mainSpellCost * 2 < m_unit->GetPower(POWER_MANA);
+    return m_mainSpellCost * 2 < m_unit->GetPower(POWER_MANA);
 }
 
 void UnitAI::SpellListChanged()

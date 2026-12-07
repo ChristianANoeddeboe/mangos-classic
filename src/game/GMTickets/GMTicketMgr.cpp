@@ -310,8 +310,10 @@ void GMTicketMgr::Save(const GMSurveyResult* survey)
 
     if (survey->HasComment())
     {
+        std::string comment = survey->GetComment();
+        CharacterDatabase.escape_string(comment);
         columns += ", comment";
-        values += ", '" + survey->GetComment() + "'";
+        values += ", '" + comment + "'";
     }
 
     CharacterDatabase.PExecute("DELETE FROM gm_surveys WHERE ticketid=%u", survey->GetTicketId());
@@ -1244,6 +1246,22 @@ GMTicketMgr::CommandResult GMTicketMgr::CanWhisper(const GMTicket* ticket, World
     else if (ticket->IsAssigned() && !ticket->IsAssignedTo(who->GetPlayerName()))
         return COMMAND_RESULT_TICKET_NOT_ASSIGNED;
     return COMMAND_RESULT_SUCCESS;
+}
+
+void GMTicketMgr::RemovePlayerReferences(ObjectGuid playerGuid)
+{
+    std::vector<GMTicket*> authored;
+    for (auto& entry : m_tickets)
+    {
+        GMTicket* ticket = entry.second;
+        if (ticket->GetAuthorGuid() == playerGuid)
+            authored.push_back(ticket);
+        else if (ticket->GetAssigneeGuid() == playerGuid)
+            ticket->ClearAssignee();
+    }
+
+    for (GMTicket* ticket : authored)
+        Remove(*ticket);
 }
 
 bool GMTicketMgr::Remove(GMTicket& ticket)

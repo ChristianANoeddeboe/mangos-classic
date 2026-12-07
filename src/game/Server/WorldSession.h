@@ -214,6 +214,8 @@ class WorldSession
         // Request set offline, close socket and put session offline
         bool RequestNewSocket(WorldSocket* socket);
         bool IsOffline() const { return m_sessionState == WORLD_SESSION_STATE_OFFLINE; }
+        // a session without socket, a bot or a player waiting to reconnect, has no client to answer the server
+        bool HasClient() const { return m_socket != nullptr; }
         WorldSessionState GetState() const { return m_sessionState; }
 
         bool PlayerLoading() const { return m_playerLoading; }
@@ -246,7 +248,7 @@ class WorldSession
         Player* GetPlayer() const { return _player; }
         char const* GetPlayerName() const;
         void SetSecurity(AccountTypes security) { _security = security; }
-#if defined(BUILD_DEPRECATED_PLAYERBOT) || defined(ENABLE_PLAYERBOTS)
+#ifdef ENABLE_PLAYERBOTS
         // Players connected without socket are bot
         const std::string GetRemoteAddress() const { return m_socket ? m_socket->GetRemoteAddress() : "disconnected/bot"; }
 #else
@@ -260,7 +262,7 @@ class WorldSession
         void AssignAnticheat(std::unique_ptr<SessionAnticheatInterface>&& anticheat);
         SessionAnticheatInterface* GetAnticheat() const { return m_anticheat.get(); }
 
-#if defined(BUILD_DEPRECATED_PLAYERBOT) || defined(ENABLE_PLAYERBOTS)
+#ifdef ENABLE_PLAYERBOTS
         void SetNoAnticheat();
 #endif
 
@@ -366,12 +368,12 @@ class WorldSession
 
         // auction
         void SendAuctionHello(Unit* unit) const;
-        void SendAuctionCommandResult(AuctionEntry* auc, AuctionAction Action, AuctionError ErrorCode, InventoryResult invError = EQUIP_ERR_OK) const;
+        void SendAuctionCommandResult(AuctionEntry* auc, AuctionAction Action, AuctionError ErrorCode, InventoryResult invError = EQUIP_ERR_OK, uint32 auctionId = 0) const;
         void SendAuctionBidderNotification(AuctionEntry* auction, bool won) const;
         void SendAuctionOwnerNotification(AuctionEntry* auction, bool sold) const;
         void SendAuctionRemovedNotification(AuctionEntry* auction) const;
-        static void SendAuctionOutbiddedMail(AuctionEntry* auction);
-        void SendAuctionCancelledToBidderMail(AuctionEntry* auction) const;
+        static void SendAuctionOutbiddedMail(AuctionEntry* auction, uint32 oldBidderLowGuid, uint32 oldBid);
+        static void SendAuctionCancelledToBidderMail(AuctionEntry* auction);
         AuctionHouseEntry const* GetCheckedAuctionHouseForAuctioneer(ObjectGuid guid) const;
 
         // Item Enchantment
@@ -402,7 +404,8 @@ class WorldSession
         const char* GetMangosString(int32 entry) const;
 
         uint32 GetLatency() const { return m_latency; }
-        void SetLatency(uint32 latency) { m_latency = latency; }
+        uint32 GetOneWayDelay() const;
+        void SetLatency(uint32 latency) { m_latency = latency; if (latency) m_pingRoundTrip = latency; }
         void ResetClientTimeDelay() { m_clientTimeDelay = 0; }
         uint32 getDialogStatus(const Player* pPlayer, const Object* questgiver, uint32 defstatus) const;
         ClientOSType GetOS() const { return m_clientOS; }
@@ -855,6 +858,7 @@ class WorldSession
         LocaleConstant m_sessionDbcLocale;
         int m_sessionDbLocaleIndex;
         std::atomic<uint32> m_latency;
+        std::atomic<uint32> m_pingRoundTrip;                // last latency reported by the client, which sends 0 in some pings
         AccountData m_accountData[NUM_ACCOUNT_DATA_TYPES];
         uint32 m_clientTimeDelay;
         uint32 m_Tutorials[8];

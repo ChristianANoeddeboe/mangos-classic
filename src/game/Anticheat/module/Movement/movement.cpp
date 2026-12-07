@@ -55,6 +55,10 @@ uint16 GetOrderResponse(uint16 opcode)
         case SMSG_MOVE_WATER_WALK:
         case SMSG_MOVE_LAND_WALK:
             return CMSG_MOVE_WATER_WALK_ACK;
+        case MSG_MOVE_TELEPORT_ACK:
+            return MSG_MOVE_TELEPORT_ACK;
+        case SMSG_MOVE_KNOCK_BACK:
+            return CMSG_MOVE_KNOCK_BACK_ACK;
         default:
             return 0;
     }
@@ -133,8 +137,8 @@ void Movement::VerifyMovementFlags(uint32 flags, uint32 &removeFlags, bool stric
 
     if (sAnticheatConfig.IsEnabled(CHEAT_TYPE_FLY_HACK))
     {
-        static constexpr uint32 flyHackFlags1 = (MOVEFLAG_WALK_MODE | MOVEFLAG_SWIMMING | MOVEFLAG_HOVER | MOVEFLAG_FALLINGFAR | MOVEFLAG_FLYING | MOVEFLAG_ONTRANSPORT);
-        static constexpr uint32 flyHackFlags2 = (MOVEFLAG_SWIMMING | MOVEFLAG_FLYING);
+        static constexpr uint32 flyHackFlags1 = (MOVEFLAG_WALK_MODE | MOVEFLAG_SWIMMING | MOVEFLAG_HOVER | MOVEFLAG_FALLINGFAR | MOVEFLAG_LEVITATING | MOVEFLAG_ONTRANSPORT);
+        static constexpr uint32 flyHackFlags2 = (MOVEFLAG_SWIMMING | MOVEFLAG_LEVITATING);
 
         if ((flags & flyHackFlags1) == flyHackFlags1)
         {
@@ -285,24 +289,20 @@ void Movement::OrderAck(uint16 opcode, uint32 counter)
         LookupOpcodeName(opcode), opcode, counter);
 }
 
-void Movement::CheckExpiredOrders(uint32 latency)
+void Movement::CheckExpiredOrders(uint32 latency, uint32 minDelay)
 {
     auto const now = WorldTimer::getMSTime();
-    const uint32 expirationDelay = 2.5 * latency;
 
-    for (auto i = _orders.begin(); i != _orders.end(); ++i)
+    // an acknowledgement waits in the session queue until the next world update, where it is handled after this check,
+    // so the latency reported by the client is not enough: each order is kept for at least minDelay
+    const uint32 expirationDelay = std::max(uint32(2.5 * latency), minDelay);
+
+    for (auto i = _orders.begin(); i != _orders.end();)
     {
-        auto const expected = i->time + expirationDelay;
-
-        if (expected < now)
-        {
-            //m_anticheat->RecordCheatInternal(CHEAT_TYPE_BAD_ORDER_ACK, "Expired order received no ACK for %s (%u) counter %u sent %u expected %u latency %u now %u",
-            //    LookupOpcodeName(i->opcode), i->opcode, i->counter, i->time, expected, latency, now);
+        if (WorldTimer::getMSTimeDiff(i->time, now) > expirationDelay)
             i = _orders.erase(i);
-
-            if (i == _orders.end())
-                break;
-        }
+        else
+            ++i;
     }
 }
 
@@ -626,7 +626,6 @@ bool Movement::HandleAnticheatTests(MovementInfo& movementInfo, WorldSession* se
 
 bool Movement::HandleSpeedChangeAck(MovementInfo& movementInfo, WorldSession* session, const WorldPacket& packet, float newSpeed)
 {
-    static char const* move_type_name[MAX_MOVE_TYPE] = {"Walk", "Run", "RunBack", "Swim", "SwimBack", "TurnRate"};
     UnitMoveType moveType;
     switch (packet.GetOpcode())
     {
@@ -650,14 +649,6 @@ bool Movement::HandleSpeedChangeAck(MovementInfo& movementInfo, WorldSession* se
             break;
         default:
             return false;
-    }
-
-    // Compare to server side speed.
-    if (!_me->GetTransport() && fabs(_me->GetSpeed(moveType) - newSpeed) > 0.01f)
-    {
-        DETAIL_LOG("%sSpeedChange player %s incorrect. %f -> %f (instead of %f)",
-                       move_type_name[moveType], _me->GetName(), clientSpeeds[moveType], newSpeed, _me->GetSpeed(moveType));
-        _me->SetSpeedRate(moveType, _me->GetSpeedRate(moveType), true);
     }
 
     // Compute anticheat generic checks - with old speed.

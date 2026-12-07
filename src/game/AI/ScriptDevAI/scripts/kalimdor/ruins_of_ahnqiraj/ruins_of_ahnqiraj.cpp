@@ -180,7 +180,7 @@ void instance_ruins_of_ahnqiraj::OnCreatureRespawn(Creature* creature)
     }
 }
 
-void instance_ruins_of_ahnqiraj::OnCreatureGroupDespawn(CreatureGroup* group, Creature* creature)
+void instance_ruins_of_ahnqiraj::OnCreatureGroupDespawn(CreatureGroup* group, Creature* /*creature*/)
 {
     // last wave makes rajaxx attack immediately
     if (group->GetGroupEntry().StringId == instance->GetMapDataContainer().GetStringId("AQ20_ZERRAN"))
@@ -272,7 +272,7 @@ void instance_ruins_of_ahnqiraj::DoSpawnAndorovIfCan()
         return;
 
     for (const auto& aAndorovSpawnLoc : aAndorovSpawnLocs)
-        player->SummonCreature(aAndorovSpawnLoc.m_uiEntry, aAndorovSpawnLoc.m_fX, aAndorovSpawnLoc.m_fY, aAndorovSpawnLoc.m_fZ, aAndorovSpawnLoc.m_fO, TEMPSPAWN_DEAD_DESPAWN, 0);
+        player->SummonCreature(aAndorovSpawnLoc.m_spawnEntry, aAndorovSpawnLoc.m_fx, aAndorovSpawnLoc.m_fy, aAndorovSpawnLoc.m_fz, aAndorovSpawnLoc.m_fo, TEMPSPAWN_DEAD_DESPAWN, 0);
 }
 
 void instance_ruins_of_ahnqiraj::Load(const char* chrIn)
@@ -307,8 +307,8 @@ void instance_ruins_of_ahnqiraj::Update(uint32 diff)
         {
             if (m_armyDelayTimer <= diff)
             {
+                // DoSendNextArmyWave sets the next delay itself (0 after the Rajaxx wave)
                 DoSendNextArmyWave();
-                m_armyDelayTimer = 3 * MINUTE * IN_MILLISECONDS;
             }
             else
                 m_armyDelayTimer -= diff;
@@ -342,7 +342,8 @@ void instance_ruins_of_ahnqiraj::DoSendNextArmyWave()
     }
     else
     {
-        if (m_currentArmyWave == MAX_ARMY_WAVES)
+        // aArmySortingParameters has MAX_ARMY_WAVES entries and wave MAX_ARMY_WAVES is handled above
+        if (m_currentArmyWave >= MAX_ARMY_WAVES)
         {
             script_error_log("Instance Ruins of Ahn'Qiraj: ERROR Something unexpected happened. Please report to SD2 team.");
             return;

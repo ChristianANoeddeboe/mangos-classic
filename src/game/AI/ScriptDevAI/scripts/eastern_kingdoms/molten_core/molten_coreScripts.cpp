@@ -48,6 +48,10 @@ bool GOUse_go_molten_core_rune(Player* /*pPlayer*/, GameObject* pGo)
             if (pInstance->GetData(m_aMoltenCoreRunes[i].m_uiType) != DONE)
                 return true;
 
+            // a rune starts lit and activated: make it ready so that the use douses it
+            pGo->SetLootState(GO_READY);
+            pGo->UseDoorOrButton();
+
             pInstance->SetData(m_aMoltenCoreRunes[i].m_uiType, SPECIAL);
             return false;
         }
@@ -55,6 +59,21 @@ bool GOUse_go_molten_core_rune(Player* /*pPlayer*/, GameObject* pGo)
 
     return true;
 }
+
+// 19636 - Fire Blossom
+struct FireBlossom : public AuraScript
+{
+    void OnPeriodicTrigger(Aura* /*aura*/, PeriodicTriggerData& data) const override
+    {
+        Creature* caster = static_cast<Creature*>(data.caster);
+        if (!caster)
+            return;
+        Unit* target = caster->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, data.spellInfo);
+        if (!target)
+            return;
+        data.target = target;
+    }
+};
 
 void AddSC_molten_core()
 {
@@ -64,4 +83,6 @@ void AddSC_molten_core()
     pNewScript->Name = "go_molten_core_rune";
     pNewScript->pGOUse = &GOUse_go_molten_core_rune;
     pNewScript->RegisterSelf();
+
+    RegisterSpellScript<FireBlossom>("spell_fire_blossom");
 }

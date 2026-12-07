@@ -40,6 +40,9 @@ class Map;
 
 #define NORMAL_INSTANCE_RESET_TIME 30 * MINUTE
 
+// lowest id handed out to a dungeon or battleground instance
+#define FIRST_INSTANCE_ID 2
+
 typedef std::set<uint32> CellGuidSet;
 
 struct MapCellObjectGuids
@@ -341,7 +344,11 @@ class MapPersistentStateManager : public MaNGOS::Singleton<MapPersistentStateMan
 
     public:                                                 // DungeonPersistentState specific
         void CleanupInstances();
-        void PackInstances() const;
+        void PackInstances();
+
+        // the instances deleted after PackInstances leave references to their ids (scheduled resets, corpses,
+        // instances entered by accounts): new instance ids start after the ids it gave to the stored instances
+        uint32 GetFirstNewInstanceId() const { return m_firstNewInstanceId; }
 
         DungeonResetScheduler& GetScheduler() { return m_Scheduler; }
 
@@ -360,6 +367,7 @@ class MapPersistentStateManager : public MaNGOS::Singleton<MapPersistentStateMan
 
         void _ResetSave(PersistentStateMap& holder, PersistentStateMap::iterator& itr);
         void _DelHelper(DatabaseType& db, const char* fields, const char* table, const char* queryTail, ...) const;
+        void _DelInvalidInstanceReferences() const;
 
         // used during global instance resets
         bool lock_instLists;
@@ -369,6 +377,9 @@ class MapPersistentStateManager : public MaNGOS::Singleton<MapPersistentStateMan
         PersistentStateMap m_instanceSaveByMapId;
 
         DungeonResetScheduler m_Scheduler;
+
+        // first id after all the ids of the instance table once PackInstances is done
+        uint32 m_firstNewInstanceId;
 };
 
 template<typename Do>

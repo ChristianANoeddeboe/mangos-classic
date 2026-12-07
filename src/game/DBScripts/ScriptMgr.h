@@ -82,7 +82,7 @@ enum ScriptCommand                                          // resSource, resTar
     // datalong = stand state (enum UnitStandStateType)
     SCRIPT_COMMAND_MODIFY_NPC_FLAGS         = 29,           // resSource = Creature
     // datalong=NPCFlags
-    // datalong2:0x00=add, 0x01=remove, 0x02=toggle
+    // datalong2:0x00=remove, 0x01=add, 0x02=toggle
     SCRIPT_COMMAND_SEND_TAXI_PATH           = 30,           // datalong = taxi path id (source or target must be player)
     SCRIPT_COMMAND_TERMINATE_SCRIPT         = 31,           // datalong = search for npc entry if provided
     // datalong2= search distance
@@ -131,7 +131,7 @@ enum ScriptCommand                                          // resSource, resTar
     SCRIPT_COMMAND_INTERRUPT_SPELL          = 47,           // datalong = SpellType enum CurrentSpellTypes
     SCRIPT_COMMAND_MODIFY_UNIT_FLAGS        = 48,           // resSource = Creature
     // datalong=UnitFlags
-    // datalong2:0x00=add, 0x01=remove, 0x02=toggle
+    // datalong2:0x00=remove, 0x01=add, 0x02=toggle
     SCRIPT_COMMAND_SET_DATA_64              = 49,           // datalong = set data param 1, datalong2 = set data param 2
     SCRIPT_COMMAND_ZONE_PULSE               = 50,           //
     SCRIPT_COMMAND_SPAWN_GROUP              = 51,           // dalalong = command
@@ -139,6 +139,8 @@ enum ScriptCommand                                          // resSource, resTar
     SCRIPT_COMMAND_SET_WORLDSTATE           = 53,           // dataint = worldstate id, dataint2 = new value, 
     SCRIPT_COMMAND_SET_SHEATHE              = 54,           // dataint = worldstate id, dataint2 = new value,
     SCRIPT_COMMAND_SET_STRING_ID            = 55,           // datalong = string_id id, datalong2 = 0 unapply, 1 apply
+    // 56 57 used in wotlk
+    SCRIPT_COMMAND_SPAWN_SPAWN_GROUP        = 58,           // datalong = spawn_group_id, datalong2=despawn_delay
     SCRIPT_COMMAND_MEETINGSTONE             = 200,          // datalong = area id - vanilla only
 };
 
@@ -191,7 +193,7 @@ struct ScriptInfo
         struct                                              // SCRIPT_COMMAND_MOVE_TO (3)
         {
             uint32 relayId;                                 // datalong
-            uint32 travelSpeed;                             // datalong2
+            uint32 flags;                                   // datalong2
             uint32 forcedMovement;                          // datalong3
         } moveTo;
 
@@ -293,8 +295,8 @@ struct ScriptInfo
         struct                                              // SCRIPT_COMMAND_MOVEMENT (20)
         {
             uint32 movementType;                            // datalong
-            uint32 wanderORpathId;                          // datalong2
-            uint32 timerOrPassTarget;                       // datalong3
+            uint32 wanderORpathIdORRelayId;                 // datalong2
+            uint32 timerOrPassTargetOrCyclic;               // datalong3
         } movement;
 
         struct                                              // SCRIPT_COMMAND_SET_ACTIVEOBJECT (21)
@@ -477,6 +479,12 @@ struct ScriptInfo
             uint32 stringId;                                // datalong
             uint32 apply;                                   // datalong2
         } stringId;
+
+        struct                                              // SCRIPT_COMMAND_SPAWN_SPAWN_GROUP (58)
+        {
+            uint32 groupId;                                 // datalong = spawn_group.Id
+            uint32 despawnDelay;                            // datalong2
+        } spawnGroupData;
 
         struct
         {

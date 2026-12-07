@@ -19,34 +19,6 @@
 #include "Spells/Scripts/SpellScript.h"
 #include "Spells/SpellMgr.h"
 
-// 11213 - Arcane Concentration
-struct ArcaneConcentration : public AuraScript
-{
-    bool OnCheckProc(Aura* aura, ProcExecutionData& procData) const override
-    {
-        if (Spell* spell = procData.spell)
-        {
-            if (IsChanneledSpell(spell->m_spellInfo))
-                return false; // these never proc
-            if (SpellEntry const* spellInfo = spell->GetTriggeredByAuraSpellInfo())
-            {
-                if (IsChanneledSpell(spellInfo))
-                {
-                    if (Spell* channeledSpell = spell->GetCaster()->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
-                    {
-                        if (channeledSpell->IsAuraProcced(aura))
-                            return false;
-
-                        channeledSpell->RegisterAuraProc(aura);
-                    }
-                }
-            }
-            spell->RegisterAuraProc(aura);
-        }
-        return true;
-    }
-};
-
 // 11170 - Shatter
 struct ShatterMage : public AuraScript
 {
@@ -120,14 +92,14 @@ struct Blizzard : public AuraScript
                 spellId = 12485;
             if (caster->HasOverrideScript(989)) // Improved Blizzard (Rank 3)
                 spellId = 12486;
-            caster->CastSpell(aura->GetTarget(), spellId, TRIGGERED_OLD_TRIGGERED);
+            if (spellId)
+                caster->CastSpell(aura->GetTarget(), spellId, TRIGGERED_OLD_TRIGGERED);
         }
     }
 };
 
 void LoadMageScripts()
 {
-    RegisterSpellScript<ArcaneConcentration>("spell_arcane_concentration");
     RegisterSpellScript<ShatterMage>("spell_shatter_mage");
     RegisterSpellScript<FireWardMage>("spell_fire_ward_mage");
     RegisterSpellScript<FrostWardMage>("spell_frost_ward_mage");

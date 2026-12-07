@@ -77,6 +77,8 @@ void MotionMaster::Initialize()
         auto creature = static_cast<Creature*>(m_owner);
         m_currentPathId = m_defaultPathId;
         MovementGenerator* movement = FactorySelector::selectMovementGenerator(creature);
+        // Initialize update timers
+        InitializeObjectUpdateTimer(movement ? movement->GetMovementGeneratorType() : IDLE_MOTION_TYPE);
         push(movement == nullptr ? &si_idleMovement : movement);
         top()->Initialize(*m_owner);
 
@@ -207,7 +209,7 @@ void MotionMaster::DirectExpire(bool reset)
 
     MovementGenerator* curr = top();
     bool onlyRemoveOne = false; // this is an ugly hack and is indicative of a need for a rework
-    if (curr->GetMovementGeneratorType() == EFFECT_MOTION_TYPE)
+    if (curr->GetMovementGeneratorType() == EFFECT_MOTION_TYPE || curr->KeepsStoredOnExpire())
         onlyRemoveOne = true;
     pop();
 
@@ -256,7 +258,7 @@ void MotionMaster::DelayedExpire(bool reset)
         m_expList = new ExpireList();
 
     // also drop stored under top() targeted motions
-    while (!empty() && (top()->IsRemovedOnExpire()))
+    while (!curr->KeepsStoredOnExpire() && !empty() && (top()->IsRemovedOnExpire()))
     {
         MovementGenerator* temp = top();
         pop();
@@ -276,7 +278,7 @@ void MotionMaster::MoveIdle()
         push(&si_idleMovement);
 }
 
-void MotionMaster::MoveRandomAroundPoint(float x, float y, float z, float radius, float verticalZ, uint32 timer)
+void MotionMaster::MoveRandomAroundPoint(float x, float y, float z, float radius, float verticalZ, uint32 timer, bool walk)
 {
     if (m_owner->GetTypeId() == TYPEID_PLAYER)
     {
@@ -286,13 +288,13 @@ void MotionMaster::MoveRandomAroundPoint(float x, float y, float z, float radius
     {
         DEBUG_FILTER_LOG(LOG_FILTER_AI_AND_MOVEGENSS, "%s move random.", m_owner->GetGuidStr().c_str());
         if (timer)
-            Mutate(new TimedWanderMovementGenerator(timer, x, y, z, radius, verticalZ));
+            Mutate(new TimedWanderMovementGenerator(*m_owner, timer, x, y, z, radius, verticalZ, walk));
         else
-            Mutate(new WanderMovementGenerator(x, y, z, radius, verticalZ));
+            Mutate(new WanderMovementGenerator(*m_owner, x, y, z, radius, verticalZ, walk));
     }
 }
 
-void MotionMaster::MoveTargetedHome(bool runHome)
+void MotionMaster::MoveTargetedHome(bool runHome, bool evade)
 {
     if (m_owner->hasUnitState(UNIT_STAT_LOST_CONTROL))
         return;
@@ -302,7 +304,7 @@ void MotionMaster::MoveTargetedHome(bool runHome)
     if (m_owner->GetTypeId() == TYPEID_UNIT)
     {
         DEBUG_FILTER_LOG(LOG_FILTER_AI_AND_MOVEGENSS, "%s targeted home", m_owner->GetGuidStr().c_str());
-        Mutate(new HomeMovementGenerator<Creature>(runHome));
+        Mutate(new HomeMovementGenerator<Creature>(runHome, evade));
     }
     else
         sLog.outError("%s attempt targeted home", m_owner->GetGuidStr().c_str());
@@ -333,7 +335,7 @@ void MotionMaster::MoveChase(Unit* target, float dist, float angle, bool moveFur
 
     DEBUG_FILTER_LOG(LOG_FILTER_AI_AND_MOVEGENSS, "%s chase to %s", m_owner->GetGuidStr().c_str(), target->GetGuidStr().c_str());
 
-    Mutate(new ChaseMovementGenerator(*target, dist, angle, moveFurther, walk, combat));
+    Mutate(new ChaseMovementGenerator(*m_owner, *target, dist, angle, moveFurther, walk, combat));
 }
 
 void MotionMaster::DistanceYourself(float dist)
@@ -362,7 +364,7 @@ void MotionMaster::MoveFollow(Unit* target, float dist, float angle, bool asMain
 
     DEBUG_FILTER_LOG(LOG_FILTER_AI_AND_MOVEGENSS, "%s follow to %s", m_owner->GetGuidStr().c_str(), target->GetGuidStr().c_str());
 
-    Mutate(new FollowMovementGenerator(*target, dist, angle, asMain, (m_owner->IsPlayer() && !m_owner->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PLAYER_CONTROLLED)), alwaysBoost));
+    Mutate(new FollowMovementGenerator(*m_owner, *target, dist, angle, asMain, (m_owner->IsPlayer() && !m_owner->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PLAYER_CONTROLLED)), alwaysBoost));
 }
 
 void MotionMaster::MoveInFormation(FormationSlotDataSPtr& sData, bool asMain /*= false*/)
@@ -383,7 +385,7 @@ void MotionMaster::MoveInFormation(FormationSlotDataSPtr& sData, bool asMain /*=
     DEBUG_FILTER_LOG(LOG_FILTER_AI_AND_MOVEGENSS, "%s is in formation with %s", m_owner->GetGuidStr().c_str(), master->GetGuidStr().c_str());
     //sLog.outString("%s is in formation with %s", m_owner->GetGuidStr().c_str(), master->GetGuidStr().c_str());
 
-    Mutate(new FormationMovementGenerator(sData, asMain));
+    Mutate(new FormationMovementGenerator(*m_owner, sData, asMain));
 }
 
 void MotionMaster::MoveStay(float x, float y, float z, float o, bool asMain)
@@ -585,6 +587,10 @@ bool MotionMaster::MoveFall(ObjectGuid guid/* = ObjectGuid()*/, uint32 relayId/*
         return false;
     }
 
+    // do not allow falling upwards - some npcs can spawn slightly underground and die there
+    if (tz > z)
+        return false;
+
     // Abort too if the ground is very near
     if (fabs(z - tz) < g_moveFallMinFallDistance)
         return false;
@@ -748,4 +754,29 @@ bool MotionMaster::GetDestination(float& x, float& y, float& z) const
     y = dest.y;
     z = dest.z;
     return true;
+}
+
+void MotionMaster::InitializeObjectUpdateTimer(const MovementGeneratorType type)
+{
+    if (m_owner->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PLAYER_CONTROLLED))
+    {
+        if (m_owner->GetNextUpdateTime())
+            m_owner->SetNextUpdateTime(0);
+
+        return;
+    }
+
+    switch (type)
+    {
+        case IDLE_MOTION_TYPE:
+            m_owner->SetNextUpdateTime(urand(500, 1000));
+            return;
+        case RANDOM_MOTION_TYPE:
+            m_owner->SetNextUpdateTime(urand(250, 500));
+            return;
+        default:
+            if (m_owner->GetNextUpdateTime())
+                m_owner->SetNextUpdateTime(0);
+            return;
+    }
 }

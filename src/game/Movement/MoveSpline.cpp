@@ -19,6 +19,7 @@
 #include "MoveSpline.h"
 #include <sstream>
 #include "Log/Log.h"
+#include "Util/Timer.h"
 #include "Entities/Unit.h"
 
 namespace Movement
@@ -143,6 +144,7 @@ namespace Movement
         splineflags = args.flags;
         facing = args.facing;
         m_Id = args.splineId;
+        m_launchTime = WorldTimer::getMSTime();
         point_Idx_offset = args.path_Idx_offset;
         time_passed = 0;
 
@@ -156,7 +158,7 @@ namespace Movement
         init_spline(args);
     }
 
-    MoveSpline::MoveSpline() : m_Id(0), speed(0), time_passed(0), point_Idx(0), point_Idx_offset(0)
+    MoveSpline::MoveSpline() : m_Id(0), m_launchTime(0), speed(0), time_passed(0), point_Idx(0), point_Idx_offset(0)
     {
         splineflags.done = true;
     }
@@ -168,7 +170,10 @@ namespace Movement
 #define CHECK(exp) \
     if (!(exp))\
     {\
-        sLog.outError("MoveSplineInitArgs::Validate: expression '%s' failed for %s", #exp, unit->GetGuidStr().c_str());\
+        if (unit)\
+            sLog.outError("MoveSplineInitArgs::Validate: expression '%s' failed for %s", #exp, unit->GetGuidStr().c_str());\
+        else\
+            sLog.outError("MoveSplineInitArgs::Validate: expression '%s' failed for cyclic spline continuation", #exp);\
         return false;\
     }
         CHECK(path.size() > 1);

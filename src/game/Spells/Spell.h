@@ -65,7 +65,7 @@ enum SpellNotifyPushType
     PUSH_TARGET_CENTER
 };
 
-enum CheckException
+enum class CheckException
 {
     EXCEPTION_NONE,
     EXCEPTION_MAGNET,
@@ -105,6 +105,7 @@ class SpellCastTargets
             m_unitTarget = target.m_unitTarget;
             m_itemTarget = target.m_itemTarget;
             m_GOTarget   = target.m_GOTarget;
+            m_CorpseTarget = target.m_CorpseTarget;
 
             m_unitTargetGUID    = target.m_unitTargetGUID;
             m_GOTargetGUID      = target.m_GOTargetGUID;
@@ -308,7 +309,7 @@ class SpellModRAII
 class SpellCastArgs
 {
     public:
-        SpellCastArgs() : m_target(nullptr), m_scriptValue(0), m_scriptValueSet(false), m_destinationSet(false)
+        SpellCastArgs() : m_target(nullptr), m_scriptValue(0), m_scriptValueSet(false), m_destinationSet(false), m_itemSet(false), m_itemTarget(nullptr)
         {
             memset(m_basePoints, 0, sizeof(m_basePoints));
         }
@@ -345,6 +346,15 @@ class SpellCastArgs
         }
         bool IsDestinationSet() const { return m_destinationSet; }
         Position GetDestination() const { return m_destination; }
+
+        SpellCastArgs& SetItemTarget(Item* itemTarget)
+        {
+            m_itemSet = true;
+            m_itemTarget = itemTarget;
+            return *this;
+        }
+        bool IsItemTargetSet() const { return m_itemSet; }
+        Item* GetItemTarget() const { return m_itemTarget; }
     private:
         Unit* m_target;
         uint64 m_scriptValue;
@@ -352,6 +362,8 @@ class SpellCastArgs
         int32* m_basePoints[3];
         bool m_destinationSet;
         Position m_destination;
+        bool m_itemSet;
+        Item* m_itemTarget;
 };
 
 class Spell
@@ -470,7 +482,6 @@ class Spell
         void TakeCastItem();
 
         SpellCastResult CheckCast(bool strict);
-        SpellCastResult CheckPetCast(Unit* target);
 
         // handlers
         void handle_immediate();
@@ -483,6 +494,7 @@ class Spell
         SpellCastResult CheckRange(bool strict);
         SpellCastResult CheckPower(bool strict);
         SpellCastResult CheckCasterAuras(uint32& param1) const;
+        bool HasAuraToDispel(Unit const* target) const;     // true when a dispel effect of the spell removes an aura of the unit it hits
 
         bool CheckSpellCancelsAuraEffect(AuraType auraType, uint32& param1) const;
         bool CheckSpellCancelsCharm(uint32& param1) const;
@@ -513,8 +525,7 @@ class Spell
 
         template<typename T> WorldObject* FindCorpseUsing();
 
-        bool CheckTarget(Unit* target, SpellEffectIndex eff, bool targetB, CheckException exception = EXCEPTION_NONE) const;
-        bool CanAutoCast(Unit* target);
+        bool CheckTarget(Unit* target, SpellEffectIndex eff, bool targetB, bool neutralFlagFill, CheckException exception = CheckException::EXCEPTION_NONE) const;
 
         static void SendCastResult(Player const* caster, SpellEntry const* spellInfo, SpellCastResult result, bool isPetCastResult = false, uint32 param1 = 0, uint32 param2 = 0);
         void SendCastResult(SpellCastResult result) const;
@@ -522,6 +533,7 @@ class Spell
         void SendSpellGo();
         void SendSpellCooldown();
         void SendInterrupted(SpellCastResult result) const;
+        void SendSpellFailedOther(SpellCastResult result) const;
         void SendChannelUpdate(uint32 time, uint32 lastTick = 0) const;
         void SendChannelStart(uint32 duration);
 
@@ -534,7 +546,7 @@ class Spell
         // void HandleAddAura(Unit* Target);
 
         void SetCastItem(Item* item);
-        Item* GetCastItem() { return m_CastItem; }
+        Item* GetCastItem() const;
 
         SpellEntry const* m_spellInfo;
         SpellEntry const* m_triggeredBySpellInfo;
@@ -575,7 +587,7 @@ class Spell
         {
             return  m_spellInfo->HasAttribute(SPELL_ATTR_USES_RANGED_SLOT);
         }
-        bool IsChannelActive() const { return m_caster->GetUInt32Value(UNIT_CHANNEL_SPELL) != 0; }
+        bool IsChannelActive() const { return m_caster && m_caster->GetUInt32Value(UNIT_CHANNEL_SPELL) != 0; }
         bool IsMeleeAttackResetSpell() const { return !m_IsTriggeredSpell && (m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_COMBAT);  }
         bool IsRangedAttackResetSpell() const { return !m_IsTriggeredSpell && IsRangedSpell() && (m_spellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_COMBAT); }
         bool IsEffectWithImplementedMultiplier(uint32 effectId) const;
@@ -707,6 +719,7 @@ class Spell
             GameObjectList tmpGOList[2];
             std::list<Item*> tempItemList;
             CorpseList tempCorpseList;
+            bool neutralFlagFill = false;
         };
         struct TempTargetingData
         {
@@ -793,7 +806,8 @@ class Spell
         std::pair<float, float> GetMinMaxRange(bool strict);
 
         Unit* m_caster;
-        Item* m_CastItem;
+        ObjectGuid m_castItemGuid;                          // the item is looked up in its owner's inventory at each use
+        ObjectGuid m_castItemOwnerGuid;
         bool m_itemCastSpell;
         ObjectGuid m_forwardedCastItemGuid;
 
@@ -850,7 +864,6 @@ class Spell
         // Spell trigger system
         //******************************************
         bool   m_canTrigger;                                // Can start trigger (m_IsTriggeredSpell can`t use for this)
-        uint8  m_negativeEffectMask;                        // Use for avoid sent negative spell procs for additional positive effects only targets
         void prepareDataForTriggerSystem();
         void PrepareMasksForProcSystem(uint8 effectMask, uint32& procAttacker, uint32& procVictim, WorldObject* caster, WorldObject* target);
 
@@ -884,7 +897,7 @@ class Spell
         CorpseTargetList m_uniqueCorpseTargetInfo;
         uint32 m_partialApplicationMask;
 
-        void AddUnitTarget(Unit* target, uint8 effectMask, CheckException exception = EXCEPTION_NONE);
+        void AddUnitTarget(Unit* target, uint8 effectMask, CheckException exception = CheckException::EXCEPTION_NONE);
         void AddGOTarget(GameObject* target, uint8 effectMask);
         void AddCorpseTarget(Corpse* target, uint8 effectMask);
         void AddItemTarget(Item* item, uint8 effectMask);
