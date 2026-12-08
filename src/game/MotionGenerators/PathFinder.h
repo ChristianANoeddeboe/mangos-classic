@@ -30,6 +30,7 @@ using Movement::Vector3;
 using Movement::PointsArray;
 
 class Unit;
+class TerrainInfo;
 
 // 74*4.0f=296y  number_of_points*interval = max_path_len
 // this is way more than actual evade range
@@ -53,6 +54,11 @@ class Unit;
 // - there is no path along the bed or it is longer than (path along the surface * factor + slack)
 #define SWIM_PATH_DETOUR_FACTOR 1.5f
 #define SWIM_PATH_DETOUR_SLACK  5.0f
+// A swimmer is off the navmesh between the bed and the surface of a liquid, that part of the path is checked for
+// - objects, this far above the path, and terrain that reaches further than this into the path
+#define SWIM_COLLISION_HEIGHT   1.0f
+// - the terrain is checked every time the path went this far
+#define SWIM_COLLISION_STEP     2.0f
 
 // How many points can be cutted
 // May occupt visual bugs when lenght > 20y
@@ -145,6 +151,8 @@ class PathFinder
         // set when the start/end of the current poly path was moved from the bed below a liquid onto its surface
         bool                    m_swimFromStart = false;
         bool                    m_swimToEnd = false;
+        Vector3                 m_swimStartSurface; // where the surface layer is entered/left, straight above when possible
+        Vector3                 m_swimEndSurface;
 
         dtQueryFilter m_filter;                     // use single filter for all movements, update it when needed
 
@@ -174,7 +182,9 @@ class PathFinder
         void BuildShortcut();
 
         // swimming support - the navmesh has separate layers for the bed below a liquid and for its surface
-        dtPolyRef getLiquidSurfacePoly(const Vector3& pos, const float* point, dtPolyRef bedPoly) const;
+        const TerrainInfo* getTerrain() const;
+        bool isSwimSegmentClear(const Vector3& from, const Vector3& to) const;
+        dtPolyRef getLiquidSurfacePoly(const Vector3& pos, const float* point, dtPolyRef bedPoly, Vector3& surfacePos) const;
         bool getPolyPathLength2D(const float* startPoint, const float* endPoint, const dtPolyRef* polyPath, uint32 polyPathSize, float& length) const;
         bool BuildSwimPolyPath(const Vector3& startPos, const Vector3& endPos, const float* startPoint, const float* endPoint,
                                dtPolyRef& startPoly, dtPolyRef& endPoly, bool pathComplete, uint32 maxPolys);
